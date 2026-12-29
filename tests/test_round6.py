@@ -30,6 +30,7 @@ class Pair(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.base = {'root': str(self.root)}
+        native._PROBED.clear()   # what the Codex CLI supports is asked afresh in every test
         r = self.call('join', name='c', provider='codex', session=str(uuid.uuid4()), project_name='P', goal='G')
         self.base['project_id'] = r['project']['id']
         self.call('join', name='a', provider='claude', session=str(uuid.uuid4()), address='p [1]', title='p', project_name='P', goal='G')

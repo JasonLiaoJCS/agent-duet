@@ -65,7 +65,7 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(seen['mail_waiting']['c']['waiting'], 3)
         self.assertEqual(seen['mail_waiting']['c']['not_yet_read'], 3)
         self.assertEqual(seen['pairing']['state'], 'active')
-        self.assertEqual((seen['pairing']['wakes_used'], seen['pairing']['max_wakes']), (1, 40))
+        self.assertEqual((seen['pairing']['wakes_used'], seen['pairing']['max_wakes']), (1, 80))
         self.assertEqual(seen['attention'], [])
         self.call('inbox', name='c')
         self.assertEqual(self.overview()['mail_waiting']['c']['not_yet_read'], 0)

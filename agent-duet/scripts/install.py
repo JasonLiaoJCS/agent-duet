@@ -225,6 +225,14 @@ def uninstall(args, custom_claude_home):
                 kept.append("Claude Desktop has a tool named agent-duet that is not this bridge; it was left alone")
         except (OSError, ValueError) as exc:
             kept.append("Claude Desktop config was left alone (%s)" % exc)
+    import steer
+    files = steer.hook_files(args.claude_home, args.codex_home)
+    for provider, label in (("claude", "Claude Code"), ("codex", "Codex")):
+        try:
+            if steer.remove_hooks(files[provider], backup=lambda path: backup(Path(path))):
+                removed.append("%s hook registration (%s)" % (label, files[provider]))
+        except OSError as exc:
+            kept.append("%s hooks file was left alone (%s)" % (label, exc))
     for home in (args.codex_home, args.claude_home):
         folder = home/"skills/agent-duet"
         marker = folder/"SKILL.md"
@@ -256,10 +264,17 @@ def summary(result, missing):
             lines.append("  %s: %s" % (label, "ok" if state else "SIGNED OUT" if state is False else "could not check"))
     lines.append("  Consult workers default to: " + ("read-only (review)" if result["default_consult_mode"] == "review" else "full permissions (work)"))
     lines.append("  Update outdated CLIs automatically: " + ("yes" if result["auto_update_cli"] else "no (enable with --auto-update on)"))
+    lines.append("  Update Agent Duet itself automatically: " + ("yes (checked once a day)" if result.get("auto_upgrade") else "no (enable with --auto-upgrade on)"))
+    hooks = result.get("steer_hooks") or {}
+    if hooks:
+        lines.append("  Mail goes straight into a running turn (hooks): " + ", ".join("%s %s" % (k, v) for k, v in hooks.items()))
     if result.get("upgrade"):
         lines.append("  Source: " + result["upgrade"])
     lines += ["", "Next:"]
     signed_out = [p for p, state in result.get("signed_in", {}).items() if state is False]
+    if str((result.get("steer_hooks") or {}).get("codex", "")).startswith(("registered", "already")):
+        lines.append("  * One time only, in the Codex app: Settings > Hooks (or type /hooks) and trust the Agent Duet entries.")
+        lines.append("    (Codex runs a new hook only after you approved it. Until then a busy Codex gets its mail at the end of its turn.)")
     for provider in signed_out:
         lines.append("  * Sign the %s CLI in: run `%s` and finish in the browser." % (provider, "claude auth login" if provider == "claude" else "codex login"))
         lines.append("    (The desktop app has its own login; this one is separate, and waking or reviewing needs it.)")
@@ -289,7 +304,13 @@ def main():
                              "work=full CLI permissions (--dangerously-* flags). Omitted keeps the previous choice, else review.")
     parser.add_argument("--auto-update", choices=["on", "off"],
                         help="Let Agent Duet update an outdated codex/claude CLI by itself so consultations never run on an "
-                             "old model. Omitted keeps the previous choice (off on a fresh install).")
+                             "old model. Omitted keeps the previous choice (on for a fresh install).")
+    parser.add_argument("--auto-upgrade", choices=["on", "off"],
+                        help="Let Agent Duet fetch and install its own new versions (checked once a day, official repository "
+                             "only, fast-forward only). Omitted keeps the previous choice (on for a fresh install).")
+    parser.add_argument("--hooks", choices=["on", "off"],
+                        help="Register the hook that hands a busy conversation its mail inside the running turn and tells the "
+                             "bridge who is busy. Omitted keeps the previous choice (on for a fresh install).")
     parser.add_argument("--upgrade", action="store_true",
                         help="Fetch the newest version first (git pull in this checkout), then install it.")
     parser.add_argument("--json", action="store_true", help="Print the full result as JSON instead of a summary.")
@@ -331,6 +352,10 @@ def main():
     previous = read_settings(codex_dest, claude_dest)
     mode = args.default_mode or previous.get("default_mode") or "review"
     settings = dict(previous, default_mode=mode)
+    if args.auto_upgrade:
+        settings["auto_upgrade"] = args.auto_upgrade == "on"
+    if args.hooks:
+        settings["hooks"] = args.hooks == "on"
     if (source.parent / ".git").exists():
         settings["source_checkout"] = str(source)  # lets "update Agent Duet" fetch and reinstall by itself
     elif not Path(str(previous.get("source_checkout") or "")).is_dir():
@@ -378,6 +403,26 @@ def main():
         result["claude_desktop"] = "registered; restart/reload Desktop to load tools"
     else:
         result["claude_desktop"] = "not configured (directory absent or skipped)"
+    import steer
+    files = steer.hook_files(args.claude_home, args.codex_home)
+    result["steer_hooks"] = {}
+    for provider, found, dest in (("claude", claude, claude_dest), ("codex", codex, codex_dest)):
+        try:
+            if settings.get("hooks") is False:
+                steer.remove_hooks(files[provider], backup=lambda path: backup(Path(path)))
+                result["steer_hooks"][provider] = "off"
+            elif found:
+                def keep(path):
+                    saved = backup(Path(path))
+                    if saved:
+                        result["backups"].append(saved)
+                result["steer_hooks"][provider] = steer.install_hooks(
+                    provider, files[provider], steer.command(sys.executable, dest/"scripts/steer.py", provider), backup=keep)
+            else:
+                result["steer_hooks"][provider] = "skipped: CLI not found"
+        except Exception as exc:   # a hooks file that cannot be edited must not undo an otherwise good install
+            result["steer_hooks"][provider] = "not changed (%s)" % exc
+    result["auto_upgrade"] = settings.get("auto_upgrade") is not False
     if args.auto_update:
         import duet
         duet.change_models_state(lambda state: state.update(auto_update=args.auto_update == "on"))

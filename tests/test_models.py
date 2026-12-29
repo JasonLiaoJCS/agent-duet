@@ -132,6 +132,7 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertTrue(report['up_to_date'])
 
     def test_nothing_is_updated_without_permission(self):
+        duet.save_models_state({'auto_update': False})   # the owner switched it off
         with patch.object(duet, 'codex_models', return_value=OUTDATED),              patch.object(duet, 'installed_version', return_value='codex-cli 0.1.0'),              patch.object(duet, 'latest_published', return_value='0.2.0'),              patch.object(duet, 'update_cli') as update:
             report = duet.models_report({'refresh': True})
             routing = duet.route('codex', 'standard', 'high')
@@ -161,6 +162,7 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual(second['model'], 'gpt-6.3-sol')
 
     def test_no_network_lookup_or_update_without_standing_permission(self):
+        duet.save_models_state({'auto_update': False})
         with patch.object(duet, 'codex_models', return_value=[model('gpt-6.2-sol')]),              patch.object(duet, 'latest_published') as registry, patch.object(duet, 'update_cli') as update:
             duet.route('codex', 'standard', 'high')
         registry.assert_not_called()

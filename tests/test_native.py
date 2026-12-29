@@ -14,6 +14,7 @@ class NativeTests(unittest.TestCase):
             self.base['project_id']=r['project']['id']
             self.call('native_bind',name=n,session=self.ids[n],address=self.ids[n] if n=='c' else 'claude-peer [abc123]')
         self.run=self.call('native_start',name='c',peer='a')['run_id']
+        native._PROBED.clear()   # what the Codex CLI supports is remembered per process; every test asks afresh
     def tearDown(self): self.tmp.cleanup()
     def call(self,op,**kw): return duet.dispatch(op,self.base|kw)
     def send(self,s='a',r='c'):
@@ -65,17 +66,52 @@ class NativeTests(unittest.TestCase):
         self.assertIsNone(payload['exact_address'])
         self.assertEqual(payload['expected_title'],'original Claude')
         self.assertEqual(payload['uuid_verified_in_live_local_inventory'],self.ids['a'])
-    def test_claude_refuses_stale_wrong_project_or_ambiguous_identity(self):
+    def relay(self,rows,address='old [abc123]'):
         from subprocess import CompletedProcess
+        with patch.object(duet,'cli',return_value=['claude']), patch.object(native.subprocess,'run') as run:
+            # The same reply stands in for the session inventory and, if a courier starts, for its event stream:
+            # a JSON list is not an event and must simply be ignored there.
+            run.return_value=CompletedProcess([],0,json.dumps(rows),'')
+            return native.relay_claude(duet,Path(self.tmp.name).resolve(),address,'old','probe',session=self.ids['a']),run
+    def test_claude_refuses_a_conversation_that_is_not_open(self):
         original=dict(sessionId=self.ids['a'],cwd=self.tmp.name,name='original Claude')
-        unrelated=original|dict(sessionId=str(uuid.uuid4()))
-        for rows in ([unrelated], [original|dict(cwd=str(Path(self.tmp.name).parent))], [original,unrelated]):
-            with self.subTest(rows=rows), patch.object(duet,'cli',return_value=['claude']), patch.object(native.subprocess,'run') as run:
-                run.return_value=CompletedProcess([],0,json.dumps(rows),'')
-                result=native.relay_claude(duet,Path(self.tmp.name).resolve(),'old [abc123]','old','probe',session=self.ids['a'])
-                self.assertEqual(result['status'],'not_sent')
-                self.assertEqual(result['reported_cost_usd'],0)
-                run.assert_called_once()
+        result,run=self.relay([original|dict(sessionId=str(uuid.uuid4()))])
+        self.assertEqual((result['status'],result['reason'],result['reported_cost_usd']),('not_sent','identity_unverified',0))
+        self.assertIn('fix',result); run.assert_called_once()   # the inventory only: no courier is paid to fail
+    def test_the_uuid_is_the_identity_not_the_folder(self):
+        # A conversation that sits in a parent, a subfolder or a scratch folder still joined this project itself.
+        elsewhere=dict(sessionId=self.ids['a'],cwd=str(Path(self.tmp.name).parent),name='original Claude')
+        result,run=self.relay([elsewhere])
+        self.assertEqual(run.call_count,2)                       # inventory, then one courier
+        payload=json.loads(run.call_args_list[1].kwargs['input'].split('\n',1)[1])
+        self.assertEqual((payload['expected_title'],payload['exact_address']),('original Claude',None))
+        self.assertNotEqual(Path(run.call_args_list[1].kwargs['cwd']).resolve(),Path(self.tmp.name).resolve())  # no project context for the courier
+    def test_a_shared_title_is_delivered_by_exact_address_or_refused(self):
+        original=dict(sessionId=self.ids['a'],cwd=self.tmp.name,name='original Claude')
+        twins=[original,original|dict(sessionId=str(uuid.uuid4()))]
+        result,run=self.relay(twins)
+        payload=json.loads(run.call_args_list[1].kwargs['input'].split('\n',1)[1])
+        self.assertEqual(payload['exact_address'],'old [abc123]')  # only the address the conversation gave can tell twins apart
+        result,run=self.relay(twins,address=self.ids['a'])         # no address on record
+        self.assertEqual((result['status'],result['reason'],result['reported_cost_usd']),('not_sent','title_not_unique',0))
+        run.assert_called_once()
+    def test_courier_is_cheap_and_falls_back_only_when_it_could_not_run(self):
+        from subprocess import CompletedProcess
+        rows=[dict(sessionId=self.ids['a'],cwd=self.tmp.name,name='original Claude')]
+        died=json.dumps({'type':'result','is_error':True,'result':'','total_cost_usd':0.02})
+        sent='\n'.join([json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1','name':'SendMessage','input':{}}]}}),
+                        json.dumps({'type':'result','is_error':False,'result':'sent','total_cost_usd':0.01})])
+        with patch.object(duet,'cli',return_value=['claude']), patch.object(native.subprocess,'run') as run:
+            run.side_effect=[CompletedProcess([],0,json.dumps(rows),''),CompletedProcess([],1,died,''),CompletedProcess([],0,sent,'')]
+            result=native.relay_claude(duet,Path(self.tmp.name).resolve(),'x [abc123]','x','probe',session=self.ids['a'])
+        models=[c.args[0][c.args[0].index('--model')+1] for c in run.call_args_list[1:]]
+        self.assertEqual(models,list(native.COURIER_MODELS)); self.assertNotIn('opus',models)
+        self.assertEqual((result['status'],result['reported_cost_usd']),('attempted',0.03))
+        with patch.object(duet,'cli',return_value=['claude']), patch.object(native.subprocess,'run') as run:
+            # It ran and found no target: that is an answer. No second model is paid to say the same.
+            run.side_effect=[CompletedProcess([],0,json.dumps(rows),''),CompletedProcess([],0,json.dumps({'type':'result','is_error':False,'result':'not found'}),'')]
+            self.assertEqual(native.relay_claude(duet,Path(self.tmp.name).resolve(),'x [abc123]','x','probe',session=self.ids['a'])['status'],'not_sent')
+            self.assertEqual(run.call_count,2)
     def queued(self):
         return patch.object(native.subprocess,'run',return_value=type('R',(),dict(returncode=0,stdout='Queued',stderr=''))())
     def test_wake_limit_is_a_rolling_rate_limit_not_an_expiry(self):

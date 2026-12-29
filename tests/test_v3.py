@@ -57,8 +57,8 @@ class DocsMatchCodeTests(unittest.TestCase):
         self.assertTrue(text.startswith('---\nname: agent-duet\ndescription: '))
         self.assertLess(len(text.split('---')[1]), 1100)
 
-    def test_version_is_stated_once_and_is_3(self):
-        self.assertTrue(duet.VERSION.startswith('3.'))
+    def test_version_is_stated_once_and_is_4(self):
+        self.assertTrue(duet.VERSION.startswith('4.'))
         self.assertEqual(duet.disk_version(), duet.VERSION)
 
 
