@@ -40,6 +40,7 @@ def connect(root):
     CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
       sender TEXT, recipient TEXT, kind TEXT, body TEXT, reply_to INTEGER,
       dedupe TEXT, created REAL, ack REAL, UNIQUE(sender,dedupe));
+    CREATE TABLE IF NOT EXISTS inbox_waiters (token TEXT PRIMARY KEY, name TEXT NOT NULL, expires REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS claims (resource TEXT PRIMARY KEY, owner TEXT, expires REAL);
     CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT,
       author TEXT, summary TEXT, next_steps TEXT, evidence TEXT, created REAL);
@@ -383,7 +384,33 @@ def popen(args, **kwargs):
     return subprocess.Popen(args, creationflags=FLAGS, start_new_session=os.name != "nt", **kwargs)
 
 def codex_models(cancel_check=None, deadline=None):
-    proc = popen(cli("codex") + ["app-server", "--stdio"], stdin=subprocess.PIPE,
+    return _codex_catalog(cancel_check, deadline)
+
+
+def codex_hook_review(path):
+    """Read the client's trust verdict. Never compute a trust hash or change a trust decision."""
+    from steer import EVENTS, _ours
+    path = Path(path).resolve()
+    try:
+        report = _codex_catalog(None, time.monotonic() + 8, path.parent)
+        entries = [row for group in report["data"] for row in group["hooks"]
+                   if _ours(row) and Path(row["sourcePath"]).resolve() == path]
+        states = {}
+        for event in EVENTS:
+            matches = [row for row in entries if row["eventName"].lower() == event.lower()]
+            if len(matches) != 1:
+                states[event] = "duplicate" if matches else "missing"
+            else:
+                row = matches[0]
+                states[event] = row["trustStatus"] if row["enabled"] else "disabled"
+        return {"events": states, "ready": all(s in ("trusted", "managed") for s in states.values())}
+    except Exception:
+        return {"ready": None, "note": "Could not read hooks/list. Check Agent Duet in Settings > Hooks or /hooks."}
+
+
+def _codex_catalog(cancel_check, deadline, hooks_home=None):
+    kwargs = {} if hooks_home is None else {"env": dict(os.environ, CODEX_HOME=str(hooks_home)), "cwd": hooks_home}
+    proc = popen(cli("codex") + ["app-server", "--stdio"], stdin=subprocess.PIPE, **kwargs,
                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
     inbox = queue.Queue()
     def reader():
@@ -420,6 +447,9 @@ def codex_models(cancel_check=None, deadline=None):
             "name": "agent_duet", "title": "Agent Duet", "version": VERSION}}})
         receive(1)
         send({"method": "initialized"})
+        if hooks_home is not None:
+            send({"id": 2, "method": "hooks/list", "params": {"cwds": [str(hooks_home)]}})
+            return receive(2)
         models, cursor = [], None
         for number in range(2, 22):
             params = {"limit": 100, "includeHidden": False}
@@ -1556,7 +1586,7 @@ def doctor():
     result = {"version": VERSION, "python": sys.executable, "python_version": sys.version.split()[0],
               "platform": sys.platform, "sqlite": sqlite3.sqlite_version, "transport": "local stdio + SQLite",
               "default_consult_mode": default_mode(), "settings_file": str(SETTINGS_FILE),
-              "native_transports": ["codex queue", "Claude ListAgents/SendMessage courier"],
+              "native_transports": ["turn/steer", "hooks", "duet_wait", "codex queue", "Claude ListAgents/SendMessage courier"],
               "providers": {}, "problems": [], "hints": []}
     if sys.version_info < (3, 10):
         result["problems"].append("Python 3.10+ is required; 3.11+ is recommended.")
@@ -1600,6 +1630,13 @@ def doctor():
     try:
         import steer
         result["steer_hooks"] = steer.hook_status()
+        codex = result["steer_hooks"]["codex"]
+        if codex["registered"] and "error" not in result["providers"]["codex"]:
+            review = codex_hook_review(codex["file"])
+            codex["review"] = review
+            if review["ready"] is False:
+                codex["working"] = False
+                result["hints"].append("Review the listed Agent Duet events in Codex Settings > Hooks or /hooks.")
         result["ready"]["steer_into_running_turn"] = {p: info["working"] for p, info in result["steer_hooks"].items()}
     except Exception as exc:
         result["steer_hooks"] = {"error": str(exc)}
@@ -1655,9 +1692,13 @@ def doctor_fix():
                 state = steer.install_hooks(provider, files[provider], steer.command(sys.executable, script, provider))
                 if state == "registered":
                     fixed.append("Registered the %s hook that hands a busy conversation its mail (takes effect in conversations opened from now on)." % provider)
-            report["steer_hooks"] = steer.hook_status()
             codex_hook = report["steer_hooks"].get("codex", {})
-            if codex_hook.get("registered") and not codex_hook.get("working") and "error" not in report["providers"].get("codex", {"error": 1}):
+            if not codex_hook.get("registered") and "error" not in report["steer_hooks"]:
+                report["steer_hooks"] = steer.hook_status()
+                codex_hook = report["steer_hooks"].get("codex", {})
+                if codex_hook.get("registered"):
+                    codex_hook["review"] = codex_hook_review(codex_hook["file"])
+            if codex_hook.get("registered") and codex_hook.get("review", {}).get("ready") is not True and not codex_hook.get("working") and "error" not in report["providers"].get("codex", {"error": 1}):
                 # Not a fault and not urgent: everything works without it, only slower. Said once, not on every check.
                 setup.append("One time only, in the Codex app: open Settings > Hooks (or type /hooks) and trust the Agent Duet entries. "
                              "Until then a message for a busy Codex conversation waits for the end of its turn instead of going straight in.")
@@ -1896,14 +1937,33 @@ def wait_for_mail(args):
     while this call waits, the conversation counts as busy, so the peer's message comes straight in."""
     seconds = max(1, min(540, int(args.get("seconds", 300))))   # clients stop a tool call at 600 s
     base = {k: args[k] for k in ("root", "project_id", "name") if k in args}
-    end, arrived = time.monotonic() + seconds, False
-    while True:
-        peek = dispatch("inbox", dict(base, peek=True, limit=1))
-        arrived = bool(peek.get("unread_before_fetch")) or any(m.get("seen") is None for m in peek.get("messages", []))
-        if arrived or time.monotonic() >= end:
-            break
-        time.sleep(2)
+    root, state, db = connect(base["root"])
+    token = uuid.uuid4().hex
+    end = time.monotonic() + seconds
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            peek = operate("inbox", dict(base, peek=True, limit=1), root, state, db)
+            db.execute("DELETE FROM inbox_waiters WHERE expires<=?", (time.time(),))
+            db.execute("INSERT INTO inbox_waiters VALUES(?,?,?)", (token, base["name"], time.time()+5))
+        # A matching receiver is already inside the original turn. No hook, CLI
+        # or extra queue entry is needed. A killed receiver loses its lease.
+        renew = time.monotonic() + 2
+        while not peek["unread_before_fetch"] and time.monotonic() < end:
+            time.sleep(min(.5, max(0, end-time.monotonic())))
+            if time.monotonic() >= renew:
+                with db:
+                    db.execute("UPDATE inbox_waiters SET expires=? WHERE token=?", (time.time()+5, token))
+                renew = time.monotonic() + 2
+            peek = operate("inbox", dict(base, peek=True, limit=1), root, state, db)
+    finally:
+        try:
+            with db:
+                db.execute("DELETE FROM inbox_waiters WHERE token=?", (token,))
+        finally:
+            db.close()
     result = dispatch("inbox", base)
+    arrived = bool(result["unread_before_fetch"])
     result.update(waited=True, new_mail=arrived,
                   note=None if arrived else "Nothing new arrived in %d s. awaiting_peer shows what the peer has not handled yet; "
                                             "if it is idle and you are blocked on it, duet_native_wake that message." % seconds)
@@ -1999,6 +2059,11 @@ def dispatch(operation, args):
             target = db.execute("SELECT provider,session FROM peers WHERE name=?", (args["recipient"],)).fetchone()
     finally:
         db.close()
+    if operation == "send" and result.pop("_receiving", False):
+        if wake:
+            result["wake"] = {"status": "receiving", "transport": "duet_wait", "processed_by_recipient": False,
+                              "delivery": "An open duet_wait will return the message to this turn. Check read_by_peer."}
+        return result
     if operation == "send" and target is not None and not result.get("duplicate"):
         try:
             import steer
@@ -2199,6 +2264,12 @@ def operate(op, a, root, state, db):
         cur = db.execute("INSERT INTO messages(sender,recipient,kind,body,reply_to,dedupe,created,footer) VALUES(?,?,?,?,?,?,?,?)",
                          (a["sender"], a["recipient"], kind, body, reply, dedupe, now, version if version and body.endswith(version) else ""))
         result = {"message_id": cur.lastrowid, "delivered_to": "durable mailbox", "gui_woken": False}
+        # Check the lease in the same transaction as delivery. The waiting
+        # receiver removes it before its final drain, including on timeout.
+        receivers = own_names(db, a["recipient"])
+        if db.execute("SELECT 1 FROM inbox_waiters WHERE expires>? AND name IN (%s)" %
+                      ",".join("?" * len(receivers)), (time.time(), *receivers)).fetchone():
+            result["_receiving"] = True
         if version:
             result["code_version"] = version
         if reply is not None and kind in ("result", "decision", "done"):

@@ -9,6 +9,8 @@ Make cross-agent teamwork feel like one project, not a protocol the user has to 
 
 ## 1. Repair first; the user is the last resort
 
+On a new computer the installer registers both apps' hooks automatically. Check `duet_doctor` → `steer_hooks.codex.review.events` for the five individual trust states. Ask the user to review just the Agent Duet entries in Settings → Hooks or CLI `/hooks` when needed. Never grant trust yourself. A live test uses a task with a nonce, no manual Steer click, a `steered` receipt and a matching reply. A `receiving` receipt means an existing `duet_wait` will return the mail directly, without waking another turn. A queued notice alone does not demonstrate in-turn delivery.
+
 The user set this up so they would not have to operate it. Repair what is wrong before you mention it, do not wait to be reminded, and do not ask permission for a repair this skill covers.
 
 - **Start every collaboration with `duet_doctor fix=true`.** One call checks both CLIs and their sign-in, resolves the two model tiers, updates an outdated CLI, installs a newer Agent Duet, registers the steer hooks and opens the sign-in for a signed-out CLI. Report `fixed` in one line, do what is in `still_to_do_by_agent`, pass on `needs_user`, and mention `one_time_setup` once.

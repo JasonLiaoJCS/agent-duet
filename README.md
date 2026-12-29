@@ -9,7 +9,7 @@ Codex 寫到一半，Claude 找到一筆會讓程式出錯的輸入。你希望�
 ![Platform](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-stdlib%20only-16796F)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-[安裝](#install) · [試一次](#try) · [常用說法](#phrases) · [訊息到了嗎](#delivery) · [長時間實驗](#shifts) · [更新與移除](#maintenance) · [English](#english)
+[安裝](#install) · [新電腦設定](#hooks) · [試一次](#try) · [常用說法](#phrases) · [訊息到了嗎](#delivery) · [長時間實驗](#shifts) · [更新與移除](#maintenance) · [English](#english)
 
 ## 這次升級，最有感的改變
 
@@ -46,7 +46,26 @@ curl -fsSL https://raw.githubusercontent.com/JasonLiaoJCS/agent-duet/main/get.sh
 
 上面的指令會下載並執行安裝腳本。也可以先[查看腳本](get.ps1)或[手動安裝](#maintenance)。安裝程式會備份要改的設定，複製 skill 並註冊本機 MCP 工具和 hooks。
 
-**第一次使用**，讓兩邊重新載入工具。Codex 要先審閱並信任 Agent Duet 的 hooks（只需一次）：桌面版在「設定 > Hooks」，CLI 使用 `/hooks`。Claude Code 不需要這一步。信任前仍能配對、收信和使用可用的原生傳輸。接著說「檢查一下 agent-duet」，確認 CLI 登入和通知狀態。[Codex hooks 說明](https://developers.openai.com/codex/hooks/)
+<a id="hooks"></a>
+### 新電腦第一次使用，怎麼讓訊息自己進來？
+
+**安裝程式會自動註冊五個 hooks，不用手改設定檔。** Hook 就是 App 發生某件事時會自動執行的小程式。例如 Codex 剛跑完測試，Claude 恰好送來一個反例，Codex 就能在同一回合看到提醒、讀信、接著修。你不必守在視窗旁按 Steer。
+
+1. **先看安裝結果。** 如果顯示 `Codex verified all five`，可直接到第 3 步。新電腦或指令有變更時，Codex 會要求本人審閱。[Codex 的信任機制](https://developers.openai.com/codex/hooks/)
+2. **在 Codex 的「設定 → Hooks」或 CLI 的 `/hooks`**，確認下列五項都指向自己剛安裝的 `agent-duet/scripts/steer.py hook codex`，再信任這五項即可。Claude Code 會從自己的設定載入。若任一端還看不到工具，請重新載入 MCP 或重開原對話。
+3. **試一次自動送達。** 兩邊都說「開配 0427」。Codex 工作中時，請 Claude「傳一個驗證碼，請 Codex 回傳」。這次先別按 Steer。看到 `steered` 和相同驗證碼的回覆，就確認訊息進了這個回合且對方有處理。
+
+| Hook | 何時執行 | Agent Duet 做什麼 |
+|---|---|---|
+| `SessionStart` | 開啟或恢復對話 | 找回原專案、搭檔和未讀數 |
+| `UserPromptSubmit` | 送出提示 | 標記忙碌，配對時提供本對話識別碼 |
+| `PostToolUse` | 每次用完工具 | 有新信就提醒，讓對方在同一回合處理 |
+| `Stop` | 回合準備結束 | 補查還沒交到對方手上的緊急交辦 |
+| `SessionEnd` | 對話關閉 | 記錄離線狀態 |
+
+**檢查設定**　說「檢查一下 agent-duet」。`registered` 表示設定已寫入，`review.ready` 表示 Codex 回報五項都受信任且啟用，`last_ran_minutes_ago` 顯示這台電腦上最近一次執行紀錄。若狀態是 `untrusted` 或 `modified`，請重新審閱。若是 `disabled`，請確認是否想啟用。若是 `missing`，確認使用同一個帳號和設定目錄後，重新執行安裝程式。舊版 CLI 不支援狀態查詢時，可以手動到 `/hooks` 確認。
+
+**能多快收到？** 原生 `turn/steer` 可用時優先直送。使用 hook 時要等工具返回或回合即將結束。若對方已在 `duet_wait` 等信，信件從該次呼叫直接返回，不必另開一輪。沒有可用的回合內管道時仍可能排隊。Hook 提醒只帶識別資訊和信件編號，正文由對方透過 `duet_inbox` 讀取。可用 `--hooks off` 移除自動提醒。[詳細投遞流程](agent-duet/references/steer.md)
 
 <a id="try"></a>
 ## 試一次，從分工到驗收
@@ -117,7 +136,8 @@ flowchart LR
 
 | 看到的狀態 | 能確定的事 |
 |---|---|
-| `steering` | 正在等對方的工具邊界 |
+| `receiving` | 對方已在原回合等信，等候中的工具會直接返回。讀取結果看 `read_by_peer` |
+| `steering` | 正在等對方的工具返回或回合結束前的檢查 |
 | `steered` | 提醒已交給正在進行的回合 |
 | `queued` / `attempted` | Codex 已排入，或 Claude 已嘗試投遞。即使 CLI 顯示無法 resume，仍可能收到 |
 | `read_by_peer` | 對方已從信箱取出這封信 |
@@ -203,7 +223,7 @@ Windows 也可執行 `agent-duet\install-windows.cmd`，macOS 和 Linux 可用 `
 
 Agent Duet connects two **existing Codex and Claude Code conversations** on the same machine. Say `開配 0427` or “Pair with code 0427” in each. Either side can provide the project directory. The code expires after ten minutes. Existing pairs persist by session UUID.
 
-Use it for implementation and independent review, mid-turn notices, durable handoffs and change-aware check-ins. Native steer requires access to the active Codex server. Tool-boundary delivery requires enabled hooks. A queue receipt alone cannot prove that the peer read the message. See [installation](#install), [pairing](agent-duet/references/pairing.md) and [operations](agent-duet/references/operations.md).
+Use it for implementation and independent review, mid-turn notices, durable handoffs and change-aware check-ins. On a new machine, the installer registers five hooks. Review the Agent Duet entries once under Codex Settings → Hooks or `/hooks`. See [setup and verification](#hooks). Native steer requires access to the active Codex server. Tool-boundary delivery requires enabled hooks. A queue receipt alone cannot prove that the peer read the message. See [installation](#install), [pairing](agent-duet/references/pairing.md) and [operations](agent-duet/references/operations.md).
 
 ## 開發與授權
 

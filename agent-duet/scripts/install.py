@@ -325,14 +325,22 @@ def summary(result, missing):
     lines.append("  Update Agent Duet itself automatically: " + ("yes (checked once a day)" if result.get("auto_upgrade") else "no (enable with --auto-upgrade on)"))
     hooks = result.get("steer_hooks") or {}
     if hooks:
-        lines.append("  Mail goes straight into a running turn (hooks): " + ", ".join("%s %s" % (k, v) for k, v in hooks.items()))
+        lines.append("  Hook registration: " + ", ".join("%s %s" % (k, v) for k, v in hooks.items()))
     if result.get("upgrade"):
         lines.append("  Source: " + result["upgrade"])
     lines += ["", "Next:"]
     signed_out = [p for p, state in result.get("signed_in", {}).items() if state is False]
     if str((result.get("steer_hooks") or {}).get("codex", "")).startswith(("registered", "already")):
-        lines.append("  * One time only, in the Codex app: Settings > Hooks (or type /hooks) and trust the Agent Duet entries.")
-        lines.append("    (Codex runs a new hook only after you approved it. Until then a busy Codex gets its mail at the end of its turn.)")
+        review = result.get("codex_hook_review", {})
+        if review.get("ready"):
+            lines.append("  * Codex verified all five Agent Duet hooks. No trust step needed.")
+        else:
+            lines.append("  * Open Codex Settings > Hooks or type /hooks. Review only the Agent Duet commands ending in steer.py hook codex.")
+            lines.append("    SessionStart, UserPromptSubmit, PostToolUse, Stop, SessionEnd. Trust the entries you reviewed.")
+            for event, status in review.get("events", {}).items():
+                if status not in ("trusted", "managed"):
+                    lines.append("    %s: %s" % (event, status))
+        lines.append("  * Ask for a test message while Codex works. Look for steered and a reply without pressing Steer.")
     for provider in signed_out:
         lines.append("  * Sign the %s CLI in: run `%s` and finish in the browser." % (provider, "claude auth login" if provider == "claude" else "codex login"))
         lines.append("    (The desktop app has its own login; this one is separate, and waking or reviewing needs it.)")
@@ -488,6 +496,8 @@ def main():
         duet.change_models_state(lambda state: state.update(auto_update=args.auto_update == "on"))
     import duet as _duet
     result["auto_update_cli"] = _duet.auto_update_enabled()
+    if result["steer_hooks"].get("codex") in ("registered", "already registered"):
+        result["codex_hook_review"] = _duet.codex_hook_review(files["codex"])
     missing = [name for name, found in (("codex", codex), ("claude", claude)) if not found]
     result["next"] = ("Reload Codex and Claude once. Then paste the same one-line pairing request into one conversation on each side."
                       if not missing else

@@ -11,6 +11,35 @@ from test_steer import steer
 
 
 class Recovery(fixtures.Pair):
+    def test_open_wait_bypasses_queue_without_any_hooks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(fixtures.native, "preflight") as probe:
+            waiting = pool.submit(self.call, "wait", name="c", seconds=8)
+            _, _, db = fixtures.duet.connect(str(self.root))
+            try:
+                end = time.monotonic() + 5
+                while not db.execute("SELECT 1 FROM inbox_waiters").fetchone() and time.monotonic() < end:
+                    time.sleep(.05)
+                result = self.call("send", sender="a", recipient="c", kind="task", body="check")
+                self.assertEqual(result["wake"]["status"], "receiving")
+                self.assertFalse(result["gui_woken"])
+                self.assertEqual(waiting.result(timeout=10)["messages"][0]["body"], "check")
+                self.assertFalse(db.execute("SELECT 1 FROM inbox_waiters").fetchone())
+                self.assertTrue(self.call("inbox", name="a")["awaiting_peer"][0]["read_by_peer"])
+                probe.assert_not_called()
+            finally:
+                db.close()
+
+    def test_expired_wait_does_not_suppress_real_notification(self):
+        _, _, db = fixtures.duet.connect(str(self.root))
+        with db:
+            db.execute("INSERT INTO inbox_waiters VALUES('dead','c',0)")
+        db.close()
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        result = self.call("send", sender="a", recipient="c", kind="task", body="check")
+        self.assertEqual(result["wake"]["status"], "steering")
+
     def test_busy_codex_prefers_native_steer_to_waiting_for_a_tool(self):
         from unittest.mock import patch
         self.hook("c", "UserPromptSubmit", prompt="work")
@@ -46,6 +75,24 @@ class Recovery(fixtures.Pair):
 
 
 class Settings(unittest.TestCase):
+    def test_codex_review_is_read_only_and_specific(self):
+        from unittest.mock import patch
+        path = Path.cwd() / "hooks.json"
+        cmd = steer.command("python", "/x/agent-duet/scripts/steer.py", "codex")
+        rows = [dict(command=cmd, sourcePath=str(path), eventName=k, enabled=True, trustStatus="trusted")
+                for k in steer.EVENTS]
+        rows.append(dict(rows[0], command="echo unrelated", trustStatus="untrusted"))
+        with patch.object(fixtures.duet, "_codex_catalog", return_value={"data": [{"hooks": rows}]}):
+            self.assertTrue(fixtures.duet.codex_hook_review(path)["ready"])
+            rows[0]["trustStatus"] = "modified"
+            rows[1]["enabled"] = False
+            review = fixtures.duet.codex_hook_review(path)
+            self.assertFalse(review["ready"])
+            self.assertEqual(review["events"]["SessionStart"], "modified")
+            self.assertEqual(review["events"]["UserPromptSubmit"], "disabled")
+        with patch.object(fixtures.duet, "_codex_catalog", side_effect=TimeoutError):
+            self.assertIsNone(fixtures.duet.codex_hook_review(path)["ready"])
+
     def test_unrelated_command_and_unsupported_hooks_are_preserved(self):
         cmd = steer.command("python", "/x/agent-duet/scripts/steer.py", "codex")
         other = {"type": "command", "command": cmd.replace(".py ", ".py.bak ")}
