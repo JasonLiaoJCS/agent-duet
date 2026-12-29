@@ -11,6 +11,10 @@ os.environ["GIT_CONFIG_COUNT"] = "0"
 
 _home = tempfile.mkdtemp(prefix='agent-duet-test-home-')
 os.environ['AGENT_DUET_HOME'] = _home
+# doctor(fix=True) can register hooks. Never repair the developer's live clients.
+os.environ['CODEX_HOME'] = os.path.join(_home, 'codex')
+os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(_home, 'claude')
+os.environ.pop('AGENT_DUET_CODEX_SOCKET', None)
 os.environ.pop('AGENT_DUET_DEFAULT_MODE', None)
 os.environ.pop('AGENT_DUET_DEPTH', None)  # the suite may itself be run by a bridge worker
 # No test may depend on a codex or claude CLI being installed; every external call is mocked.
