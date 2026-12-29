@@ -45,11 +45,13 @@ class BudgetTests(Pair):
         m = self.call('send', sender='c', recipient='a', body='x')['message_id']
         granted = []
 
-        def courier(d, root, address, title, text, budget=0.10, session=None):
+        def courier(d, root, address, title, text, budget=0.10, session=None, mode=None):
             granted.append(budget)
             return {'status': 'not_sent', 'response': 'no such session', 'reported_cost_usd': 0.02, 'exit_code': 0}
         with patch.object(native, 'relay_claude', side_effect=courier):
             results = [self.call('native_wake', name='c', message_id=m)['status'] for _ in range(6)]
+        self.assertEqual(results[0], 'not_sent')
+        self.assertNotIn('unknown', results)
         self.assertIn('courier_budget_reached', results)                  # retrying does not reset the budget
         self.assertLessEqual(len(granted) * 0.02, 0.03 + 0.02)            # at most one call past the threshold
         for later in granted[1:]:
