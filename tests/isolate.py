@@ -4,6 +4,11 @@ import os
 import shutil
 import tempfile
 
+# The suite creates throwaway, offline Git repositories. Do not inherit host
+# credential helpers: on Windows patch.dict can drop their empty VALUE_n while
+# leaving COUNT set, making even git init fail with "missing config value".
+os.environ["GIT_CONFIG_COUNT"] = "0"
+
 _home = tempfile.mkdtemp(prefix='agent-duet-test-home-')
 os.environ['AGENT_DUET_HOME'] = _home
 os.environ.pop('AGENT_DUET_DEFAULT_MODE', None)

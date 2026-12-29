@@ -162,7 +162,7 @@ class CheckInTests(Case):
         self.call('native_start', name='a', peer='c', max_wakes=2, max_hours=8)
         results = [self.fire(30)['result'] for _ in range(3)]
         self.assertEqual(results[:2], ['woken: queued', 'woken: attempted'])
-        self.assertEqual(results[2], 'woken: limit_reached')
+        self.assertEqual(results[2], 'mailbox only: limit_reached')
         with self.assertRaises(ValueError):
             duet.check_arguments('native_wake', self.base | {'name': 'a', 'message_id': 1, '_system': True})
 

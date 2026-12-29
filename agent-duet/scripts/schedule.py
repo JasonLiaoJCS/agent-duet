@@ -56,12 +56,19 @@ def write(db):
     return load(db)
 
 
+def retire_checkins(db, now):
+    # Stale instructions to wake a peer or schedule another shift must not
+    # outlive the plan. Preserve ordinary correspondence and check-in history.
+    db.execute("UPDATE messages SET ack=? WHERE sender='scheduler' AND kind='task' AND ack IS NULL", (now,))
+
+
 def stop(db, now, state="stopped"):
     """End the active schedule, if any. Returns (data before, timer identity) or (None, None)."""
     data = write(db)
     if not data or data.get("state") not in ("active", "paused") or (state == "paused" and data.get("state") == "paused"):
         return None, None
     timer = (data.get("pid"), data.get("birth"))
+    retire_checkins(db, now)
     data.update(state=state, ended=now, rev=int(data.get("rev", 0)) + 1)
     save(db, data)
     return data, timer
@@ -97,7 +104,7 @@ def parse_watch(root, text):
     if len(patterns) > 10:
         raise ValueError("watch takes at most 10 paths or patterns")
     for pattern in patterns:
-        if pattern.startswith("/") or ":" in pattern or ".." in Path(pattern).parts:
+        if not Path(pattern).parts or pattern.startswith("/") or ":" in pattern or ".." in Path(pattern).parts:
             raise ValueError("watch paths are relative to the project folder, for example runs/log.txt or results/*.json")
     return patterns
 
@@ -105,24 +112,38 @@ def parse_watch(root, text):
 SCAN_LIMIT = 2000
 
 
+def _matches(root, pattern):
+    # Path.glob is lazy on some Python versions. Catch errors during iteration
+    # as well, without listing a million training artifacts before SCAN_LIMIT.
+    try:
+        yield from root.glob(pattern)
+    except (OSError, ValueError, NotImplementedError):
+        return
+
+
 def scan(root, patterns):
     """(fingerprint, files matched, truncated). Names, sizes and nanosecond modification times of the
     watched files: cheap, and a rewrite within the same second still shows."""
-    seen, truncated = [], False
+    seen, truncated, visited = [], False, set()
+    root = Path(root).resolve()
     for pattern in patterns:
         if truncated:
             break
-        try:
-            matches = sorted(Path(root).glob(pattern))
-        except (OSError, ValueError):
-            continue
-        for match in matches:
+        for match in _matches(root, pattern):
+            try:
+                match.resolve().relative_to(root)
+            except (OSError, ValueError, RuntimeError):
+                continue
             files = [match] if match.is_file() else (p for p in match.rglob("*") if p.is_file()) if match.is_dir() else []
             for path in files:
                 try:
+                    if path in visited:
+                        continue
+                    path.resolve().relative_to(root)
+                    visited.add(path)
                     info = path.stat()
                     seen.append((path.relative_to(root).as_posix(), info.st_size, info.st_mtime_ns))
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     continue
                 if len(seen) > SCAN_LIMIT:
                     seen.pop()
@@ -215,11 +236,20 @@ def start_timer(root, db):
     data.update(claimed_at=now, claim=token)
     save(db, data)
     db.commit()
-    proc = launch(root, token)
+    try:
+        proc = launch(root, token)
+    except OSError as exc:
+        current = write(db)
+        if current and current.get("claim") == token:
+            current.update(claim=None, claimed_at=None, timer_error=str(exc)[:240])
+            save(db, current)
+        db.commit()
+        raise
     current = write(db)
     if current and current.get("id") == data.get("id") and current.get("state") == "active" and current.get("claim") == token:
         # The claim only covers the instant of launching. Once the timer is recorded, a later death
         # (a reboot, a kill) is noticed from its process identity and it is restarted at once.
+        current.pop("timer_error", None)
         current.update(pid=proc.pid, birth=duet.process_birth(proc.pid), claimed_at=None, claim=None)
         save(db, current)
     db.commit()  # if the token no longer matches, the timer we launched finds another owner and exits
@@ -257,7 +287,7 @@ def operate(op, a):
     root, state, db = duet.connect(a["root"])
     try:
         project = db.execute("SELECT * FROM project WHERE singleton=1").fetchone()
-        if not project or a.get("project_id") != project["id"]:
+        if not project or project["root"] != os.path.normcase(str(root)) or a.get("project_id") != project["id"]:
             raise ValueError("Project ID mismatch; join this exact root first")
         now = time.time()
         if op == "schedule_status":
@@ -267,7 +297,14 @@ def operate(op, a):
                         "also": "mode=custom with pattern='claude:60,codex:60,codex:90'; mode=adaptive to decide after every check, "
                                 "optionally with around_minutes as the user's rough scale; watch='path,glob' to wake only on change"}
             restarted = ensure_running(root, db)
-            return describe(load(db), now) | ({"note_timer": restarted} if restarted else {})
+            data = load(db)
+            report = describe(data, now)
+            for entry in report["recent"]:
+                if entry.get("message_id"):
+                    mail = db.execute("SELECT seen,ack FROM messages WHERE id=?", (entry["message_id"],)).fetchone()
+                    if mail:
+                        entry["receipt"] = ("closed" if mail["ack"] else "read" if mail["seen"] else "unread")
+            return report | ({"note_timer": restarted} if restarted else {})
         duet.peer(db, a["name"])
         mine = db.execute("SELECT provider FROM peers WHERE name=?", (a["name"],)).fetchone()["provider"]
         if op == "schedule_next":
@@ -343,10 +380,25 @@ def operate(op, a):
         if not 0.5 <= hours <= 168:
             raise ValueError("hours must be between 0.5 and 168 (one week); set it again to continue longer")
         watch = parse_watch(root, a.get("watch"))
+        db.commit()  # release any schema migration write before a large tree scan
+        before = load(db)
+        pair_before = db.execute("SELECT id,state FROM native_run").fetchone()
         watch_fp, matched, truncated = scan(root, watch) if watch else (None, 0, False)  # before the write transaction
         longest = max(minutes for _, minutes in pattern)
         quiet = minutes_ok(a.get("max_quiet_minutes", min(1440, longest * 4)), 30, 1440)
-        write(db)
+        current = write(db)
+        native.guard_supervisor(db)
+        if current != before or pair_before != db.execute("SELECT id,state FROM native_run").fetchone():
+            raise ValueError("The schedule or pairing changed during setup. Check status before trying again.")
+        if not native.bound_pair(db, list(names.values())):
+            raise ValueError("Both scheduled conversations must be bound first")
+        if pair_before and pair_before["state"] == "active":
+            run = db.execute("SELECT * FROM native_run").fetchone()
+            if duet.conversation(db, a["name"]) not in {duet.conversation(db, run[k]) for k in ("first_peer", "second_peer")}:
+                raise ValueError("A different pair owns this schedule")
+        if int(a.get("max_checks", 200)) < 1:
+            raise ValueError("max_checks must be positive")
+        retire_checkins(db, now)
         data = {"id": uuid.uuid4().hex[:12], "rev": 1, "state": "active", "mode": mode, "preset": preset,
                 "pattern": [list(step) for step in pattern], "index": 0, "around_minutes": around,
                 "around_strict": bool(around) and strict,
@@ -411,7 +463,7 @@ def prepare(root, db, data, now, watch_fp=None):
     paused = None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_run'").fetchone():
         run = db.execute("SELECT state FROM native_run").fetchone()
-        if run and run["state"] in ("paused", "needs_user"):
+        if run and run["state"] in ("paused", "needs_user", "completed"):
             paused = run["state"]
     message_id, why = None, None
     if not recipient:
@@ -419,13 +471,19 @@ def prepare(root, db, data, now, watch_fp=None):
     elif paused:
         entry["result"] = "skipped: the collaboration is " + paused
     else:
-        seen = db.execute("SELECT seen FROM peers WHERE name=?", (recipient,)).fetchone()["seen"] or 0
+        aliases = duet.own_names(db, recipient)
+        marks = ",".join("?" for _ in aliases)
+        seen = db.execute(f"SELECT MAX(seen) FROM peers WHERE name IN ({marks})", aliases).fetchone()[0] or 0
         changed, current = None, None
         if data.get("watch"):
             current = watch_fp or fingerprint(root, data["watch"])
             changed = current != data.get("watch_fp")
             quiet_for = now - float(data.get("last_real_check") or data["started"])
-            if changed:
+            failed = data.pop("undelivered_check", None)
+            if failed and db.execute("SELECT 1 FROM messages WHERE id=? AND ack IS NULL AND seen IS NULL", (failed,)).fetchone():
+                why = "The previous check-in could not be sent. Verify progress at this scheduled check."
+                data["undelivered_check"] = failed
+            elif changed:
                 why = "The watched files changed since the last check: " + ", ".join(data["watch"])
             elif quiet_for >= data.get("max_quiet", 4 * 3600):
                 why = "The watched files have not changed for %d minutes; check that the run is still alive." % round(quiet_for / 60)
@@ -453,7 +511,8 @@ def prepare(root, db, data, now, watch_fp=None):
                 # The baseline moves only when a check-in was really handed over, so a change seen
                 # while that side was busy is still pending at the next check.
                 data["watch_fp"] = current
-            entry.update(number=number, result="check-in left in the mailbox")
+            data.pop("undelivered_check", None)
+            entry.update(number=number, message_id=message_id, result="check-in left in the mailbox")
     if message_id is None:
         data["skipped"] = int(data.get("skipped", 0)) + 1
     data["history"] = (data.get("history") or [])[-19:] + [entry]
@@ -476,10 +535,21 @@ def deliver(root, db, message_id, schedule_id=None):
                                                     "_schedule_id": schedule_id},
                               root, root / ".agent-duet", db, project)
         db.commit()
-        return "woken: " + str(woke.get("status")) + ((" (" + str(woke["error"])[:160] + ")") if woke.get("error") else "")
+        status = str(woke.get("status"))
+        if status in ("not_sent", "failed", "cooldown", "limit_reached", "courier_budget_reached"):
+            return "mailbox only: " + status + ((" (" + str(woke["error"])[:160] + ")") if woke.get("error") else "")
+        if status in ("unknown", "sending"):
+            return "delivery uncertain: " + status
+        return "woken: " + status
     except Exception as exc:
         db.rollback()
         return "left in the mailbox; wake failed: " + str(exc)[:200]
+
+
+def record_delivery(data, entry, result):
+    entry["result"] = result
+    if data.get("watch") and result.startswith(("mailbox only:", "left in the mailbox;")):
+        data["undelivered_check"] = entry["message_id"]
 
 
 def fire(root, db, data, now):
@@ -487,7 +557,7 @@ def fire(root, db, data, now):
     entry, message_id = prepare(root, db, data, now)
     db.commit()
     if message_id is not None:
-        entry["result"] = deliver(root, db, message_id, data.get("id"))
+        record_delivery(data, entry, deliver(root, db, message_id, data.get("id")))
     return entry
 
 
@@ -504,6 +574,9 @@ def runner(root, token=None):
             if not data or data.get("state") != "active":
                 db.commit()
                 return
+            if glance and glance.get("id") != data.get("id"):
+                db.commit()
+                return  # a replacement schedule starts its own timer
             if data.get("pid") not in (None, me) and alive(data):
                 db.commit()
                 return  # another timer owns this schedule
@@ -546,7 +619,7 @@ def runner(root, token=None):
                 if current and current.get("id") == data.get("id"):
                     for item in current.get("history", []):
                         if item.get("tick") == entry["tick"]:
-                            item["result"] = result
+                            record_delivery(current, item, result)
                     save(db, current)
                 db.commit()
         finally:

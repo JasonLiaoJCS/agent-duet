@@ -52,6 +52,8 @@ def report_file(root, run):
     os.replace(temporary,path)
 
 def parse_report(answer):
+    if not isinstance(answer,str):
+        raise ValueError("Missing text handoff")
     for line in reversed(answer.splitlines()):
         if line.strip().startswith('DUET_RESULT:'):
             value=json.loads(line.strip()[12:].strip())
@@ -65,7 +67,7 @@ def parse_report(answer):
             evidence=value.get('evidence',[])
             if not isinstance(evidence,list) or len(evidence)>30 or any(not isinstance(e,str) or len(e)>2000 for e in evidence):
                 raise ValueError('Invalid verification evidence')
-            value['evidence']=evidence
+            value['evidence']=[item.strip() for item in evidence if item.strip()]
             return value
     raise ValueError('Worker did not supply a structured completion report')
 
@@ -80,7 +82,7 @@ def advance(data, report, job_id):
     d['message']=report['summary']
     if report['status']=='needs_user':
         return 'needs_user',d
-    if d['phase']=='review' and d.get('ready_by') and report['status']=='complete' and report['evidence']:
+    if d['phase']=='review' and d.get('ready_by') and d['ready_by']!=d['provider'] and report['status']=='complete' and any(e.strip() for e in report['evidence']):
         return 'completed',d
     signatures=[hashlib.sha256((r['report']['summary']+'\n'+r['report'].get('next_task','')).encode()).hexdigest()
                 for r in d['history'][-3:]]
@@ -130,6 +132,13 @@ def launch(root,run_id):
         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
         creationflags=flags,start_new_session=os.name!='nt',env=env)
 
+def guard_schedule(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule'").fetchone():
+        import schedule
+        if (schedule.load(db) or {}).get('state') == 'active':
+            raise ValueError('Pause the active check-in schedule before starting background writers')
+
+
 def operate(op,a):
     root,state,db=database(a['root'])
     try:
@@ -151,6 +160,7 @@ def operate(op,a):
             if first not in ('codex','claude'):
                 raise ValueError('Invalid first provider')
             db.execute('BEGIN IMMEDIATE')
+            guard_schedule(db)
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_run'").fetchone() and db.execute("SELECT 1 FROM native_run WHERE state='active'").fetchone():
                 raise ValueError('Stop native conversation cooperation before starting background writers')
             if db.execute("SELECT 1 FROM autoruns WHERE state IN ('queued','running','stopping')").fetchone():
@@ -183,7 +193,13 @@ def operate(op,a):
         run=load(db,a['run_id'])
         if run['project_id']!=a['project_id']:
             raise ValueError('Run belongs to another project')
-        if run['state'] in ACTIVE and run['pid'] and duet.alive_identity(run['pid'],run['birth']) is False:
+        missing = not run['pid'] and time.time()-run['updated']>60
+        if run['state'] in ACTIVE and (missing or (run['pid'] and duet.alive_identity(run['pid'],run['birth']) is False)):
+            db.execute('BEGIN IMMEDIATE')
+            latest=load(db,run['id'])
+            if (latest['pid'],latest['state'],latest['updated']) != (run['pid'],run['state'],run['updated']):
+                db.rollback()
+                return operate(op,a)
             run['data']['message']='Supervisor exited unexpectedly. Inspect/reconcile its job, then resume.'
             save(db,run['id'],'interrupted',run['data']);run=load(db,run['id'])
         if op=='autopilot_status':
@@ -213,7 +229,7 @@ def operate(op,a):
                 raise ValueError('Invalid resume limits')
             d=run['data'];d['max_turns']=d['turn']+extra;d['deadline']=time.time()+hours*3600
             d.pop('stopping_since',None)
-            if run['state'] in {'failed','needs_user','cancelled'} and d.get('current_job'):
+            if run['state'] in {'failed','needs_user','cancelled','limit_reached'} and d.get('current_job'):
                 old=duet.dispatch('job',{'root':str(root),'project_id':project['id'],'job_id':d['current_job']})
                 if old['status'] not in duet.TERMINAL:
                     raise ValueError('Previous worker is still active; cancel/reconcile it before resuming')
@@ -224,7 +240,16 @@ def operate(op,a):
                 d['next_task']+='\nUser follow-up: '+a['instructions'][:10000]
             d['message']='Resuming from saved handoff'
             with db:
-                changed=db.execute("UPDATE autoruns SET stop=0,state='queued',data=?,pid=NULL,birth=NULL WHERE id=? AND state NOT IN ('queued','running','stopping')",(duet.encode(d),run['id']))
+                db.execute("BEGIN IMMEDIATE")
+                guard_schedule(db)
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_run'").fetchone() and db.execute("SELECT 1 FROM native_run WHERE state='active'").fetchone():
+                    raise ValueError('A native pair took ownership while resuming')
+                if db.execute("SELECT 1 FROM autoruns WHERE state IN ('queued','running','stopping')").fetchone():
+                    raise ValueError('Another supervisor is already active')
+                if db.execute("SELECT 1 FROM jobs WHERE requester<>? AND status NOT IN ('completed','failed','cancelled','timed_out','interrupted')",(d['owner'],)).fetchone():
+                    raise ValueError('Finish other project workers before resuming')
+                changed=db.execute("UPDATE autoruns SET stop=0,state='queued',data=?,pid=NULL,birth=NULL,updated=? WHERE id=? AND state=? AND updated=?",
+                                   (duet.encode(d),time.time(),run['id'],run['state'],run['updated']))
                 if not changed.rowcount:
                     raise ValueError('Run was resumed concurrently')
             try:
@@ -297,6 +322,9 @@ def runner(root,run_id):
                 with db:
                     db.execute('UPDATE autoruns SET updated=? WHERE id=?',(time.time(),run_id))
                 time.sleep(1);continue
+            latest=load(db,run_id)
+            if latest['stop'] or time.time()>=d['deadline']:
+                continue  # a stop or expiry during the final review wins
             if job['status']!='completed':
                 d['message']=f"Worker {job['status']}: {duet.encode(job.get('result'))[:4000]}. No success was claimed."
                 save(db,run_id,'failed',d);break
