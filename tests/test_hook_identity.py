@@ -13,7 +13,8 @@ from test_steer import steer
 class Recovery(fixtures.Pair):
     def test_last_active_is_not_the_bound_peer(self):
         self.call("native_start", name="a", peer="c")
-        self.call("join", name="other", provider="claude", session=str(uuid.uuid4()))
+        self.call("join", name="other", provider="claude", session=str(uuid.uuid4()),
+                  project_name="Secret project name", goal="Secret goal text")
         projects = [dict(root=str(self.root), project_id=self.pid)]
         card, count, revive = steer.card("codex", self.ids["c"], "", projects, time.time())
         self.assertEqual(count, 1)
