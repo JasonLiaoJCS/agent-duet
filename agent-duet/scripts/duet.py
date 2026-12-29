@@ -73,6 +73,10 @@ def connect(root):
         except sqlite3.OperationalError:
             if "seen" not in {r[1] for r in db.execute("PRAGMA table_info(messages)")}:
                 raise
+    db.executescript("""
+        CREATE INDEX IF NOT EXISTS duet_recipient_pending ON messages(recipient, id) WHERE ack IS NULL;
+        CREATE INDEX IF NOT EXISTS duet_sender_pending ON messages(sender, id) WHERE ack IS NULL;
+    """)
     return root, state, db
 
 def process_birth(pid):
@@ -1571,6 +1575,7 @@ def doctor_fix():
 REPOSITORY = "JasonLiaoJCS/agent-duet"
 GUIDE = [
     # (the user's situation, what they can say, what the agent does)
+    ("兩邊輸入同一組數字", "開配 0427", "duet_pair with the same code on both sides, then duet_inbox"),
     ("第一次在這個專案使用", "用 agent-duet 配對這個專案：<完整路徑>。目標：<要完成的事>",
      "duet_doctor fix=true, then duet_join with the session UUID; verify both directions once"),
     ("想知道做到哪了", "目前進度", "duet_status (overview), duet_inbox; act on attention first"),
@@ -1735,6 +1740,9 @@ def finish(a):
                           "Nothing has to be paired again: duet_native_start allows wakeups again, and setting a schedule does that by itself.")}
 
 def dispatch(operation, args):
+    if operation == "pair":
+        import pairing
+        return pairing.pair(sys.modules[__name__], args)
     if operation.startswith('autopilot_'):
         import autopilot
         return autopilot.operate(operation,args)
@@ -1990,7 +1998,16 @@ def operate(op, a, root, state, db):
         limit = max(1, min(100, int(a.get("limit", 20))))
         names = own_names(db, a["name"])
         marks = ",".join("?" * len(names))
-        messages = [dict(r) for r in db.execute(f"SELECT * FROM messages WHERE recipient IN ({marks}) AND ack IS NULL ORDER BY id LIMIT ?", (*names, limit))]
+        # Old, read-but-open work must not hide a new cancellation on page 2.
+        priority = "seen IS NOT NULL, CASE kind WHEN 'cancel' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, id"
+        after = max(0, int(a.get("after_id", 0)))
+        if "after_id" in a:
+            priority = "id"  # stable pagination for a complete backlog review
+        where = f"recipient IN ({marks}) AND ack IS NULL AND id>?"
+        total, unread = db.execute(f"SELECT COUNT(*),COUNT(*)-COUNT(seen) FROM messages WHERE {where}",
+                                   (*names, after)).fetchone()
+        messages = [dict(r) for r in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {priority} LIMIT ?",
+                                                 (*names, after, limit))]
         if messages and a.get("peek") is not True:
             # Reading is the delivery receipt the sender sees; it does not consume the message.
             # A background watcher peeks, so only the conversation itself can produce a receipt.
@@ -2004,7 +2021,17 @@ def operate(op, a, root, state, db):
             awaiting.append({"message_id": r["id"], "recipient": r["recipient"], "kind": r["kind"],
                              "age_minutes": round((now - r["created"]) / 60), "wake": wake["state"] if wake else "not woken",
                              "read_by_peer": r["seen"] is not None})
-        return {"messages": messages, "ack_required": True, "awaiting_peer": awaiting}
+        result = {"messages": messages, "ack_required": True, "awaiting_peer": awaiting,
+                  "pending": total, "unread_before_fetch": unread, "remaining": max(0, total-len(messages))}
+        if total > len(messages):
+            result["next_after_id"] = messages[-1]["id"] if "after_id" in a and messages else 0
+        if a.get("handoff"):
+            result["latest_checkpoint"] = (lambda r: dict(r) if r else None)(
+                db.execute("SELECT * FROM checkpoints ORDER BY id DESC LIMIT 1").fetchone())
+            result["open_claims"] = [dict(r) for r in db.execute("SELECT * FROM claims WHERE expires>?", (now,))]
+            result["running_jobs"] = [dict(r) for r in db.execute(
+                "SELECT id,provider,status,updated FROM jobs WHERE status IN ('queued','running','orphaned')")]
+        return result
     if op == "ack":
         peer(db, a["name"])
         count = 0
@@ -2126,6 +2153,7 @@ S = {"type": "string"}
 I = {"type": "integer"}
 ROOT = {"type": "string", "description": "Absolute shared collaboration project root. All peers must use the SAME path."}
 DEFS = {
+    "pair": ("開配 0427 / Pair two existing conversations by the same local numeric code. Preserve leading zeros. Omit code to generate one. Pass your real session UUID and only a known project root. One side can supply the root. With neither root this creates a private mailbox only. Wait up to 45 seconds for the other side.", {"provider":{"enum":["codex","claude"]}, "session":S, "code":S, "root":ROOT, "goal":S, "wait_seconds":I}, ["provider"]),
     "native_bind": ("Bind YOUR actual original desktop/CLI conversation to this project. Codex address=thread UUID; Claude address=exact ListAgents address with disambiguating identifier. Binding alone is not delivery verification.", {"root":ROOT,"name":S,"session":S,"address":S,"title":S},["root","name","session"]),
     "native_start": ("Enable a bounded native conversation pair after BOTH sessions joined and bound themselves. Optional: the first native_wake starts a pairing with the defaults. Use this to set limits or resume after a stop. Defaults 40 wakes and USD 2 courier estimate per rolling 8-hour window; the pairing itself never expires and survives restarts. This does not cap original conversation token usage.",{"root":ROOT,"name":S,"peer":S,"max_wakes":I,"max_hours":{"type":"number"},"courier_budget_usd":{"type":"number"}},["root","name","peer"]),
     "native_wake": ("Notify the bound original conversation of a durable message via codex queue or a Claude native-message courier. Call after send, and only when the peer is stopped and must act now. run_id is optional: the current pairing is used, and the first wake between two bound conversations creates it. Never equate queued/attempted with processed; verify reply/ack. Idempotent per message; timeout is ambiguous and not automatically retried.",{"root":ROOT,"name":S,"run_id":S,"message_id":I},["root","name","message_id"]),
@@ -2148,7 +2176,7 @@ DEFS = {
     "checkpoint": ("Save a concise durable handoff for resuming tomorrow: outcome, evidence, remaining work.", {"root": ROOT, "name": S, "summary": S, "next_steps": S, "evidence": S}, ["root", "name", "summary"]),
     "set_goal": ("Update this project's agreed goal after notifying/reconciling with peers; compare-and-set prevents stale overwrites.", {"root": ROOT, "name": S, "goal": S, "expected_goal": S}, ["root", "name", "goal", "expected_goal"]),
     "send": ("Queue a task, critique, reply or cancellation to an existing peer. A reply (reply_to) of kind result, decision or done closes the message it answers; any other kind leaves it open. wake=true also wakes the peer's original conversation in the same call; use it only when the peer is stopped and must act now, never for an update or a change log. A message of kind result gets one line naming the git branch, commit and uncommitted files, so a review is bound to that version (git=false leaves it out).", {"root": ROOT, "sender": S, "recipient": S, "body": S, "kind": S, "reply_to": I, "dedupe": S, "wake": {"type": "boolean"}, "git": {"type": "boolean"}}, ["root", "sender", "recipient", "body"]),
-    "inbox": ("Read unacknowledged messages for this conversation (including mail addressed to its earlier names); call at work checkpoints. Reading marks them as read for the sender. Also returns awaiting_peer: your own handoffs the peer has not handled yet, with age, wake state and read_by_peer (the peer's conversation fetched it). peek=true reads without marking anything as read.", {"root": ROOT, "name": S, "limit": I, "peek": {"type": "boolean"}}, ["root", "name"]),
+    "inbox": ("Read unacknowledged messages for this conversation (including mail addressed to its earlier names); call at work checkpoints. Reading marks them as read for the sender. Also returns awaiting_peer: your own handoffs the peer has not handled yet, with age, wake state and read_by_peer (the peer's conversation fetched it). Unread first. peek=true avoids marking read. handoff=true includes checkpoint, active claims and running jobs. For a full chronological review start with after_id=0 and use next_after_id.", {"root": ROOT, "name": S, "limit": I, "after_id": I, "handoff": {"type":"boolean"}, "peek": {"type": "boolean"}}, ["root", "name"]),
     "ack": ("Acknowledge messages you have handled. A reply of kind result, decision or done already closes its original. Reading alone never consumes a message.", {"root": ROOT, "name": S, "ids": {"type": "array", "items": I}}, ["root", "name", "ids"]),
     "claim": ("Acquire/renew an exact-key cooperative edit lease; coordinate scopes first.", {"root": ROOT, "name": S, "resource": S, "lease_seconds": I}, ["root", "name", "resource"]),
     "release": ("Release your cooperative edit lease.", {"root": ROOT, "name": S, "resource": S}, ["root", "name", "resource"]),
@@ -2157,6 +2185,8 @@ DEFS = {
     "cancel": ("Cancel only a bridge-owned CLI job; its worker terminates its process tree.", {"root": ROOT, "job_id": S}, ["root", "job_id"]),
 }
 for _name, _spec in DEFS.items():
+    if _name == "pair":
+        continue
     if _name in ("join", "status"):
         _spec[1]["project_id"] = {"type": "string", "description": "Optional here; if given it must match this root's project."}
     elif "root" in _spec[1]:
