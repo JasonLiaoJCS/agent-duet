@@ -65,7 +65,7 @@ class EndToEnd(unittest.TestCase):
             recovered = self.call("pair", **query)["projects"][0]
             self.assertEqual(recovered["unread"], 1)
             self.assertEqual(recovered["peer"], side["peer"])
-            inbox = self.call("inbox", **project, name=side["name"], handoff=True)
+            inbox = self.call("inbox", root=project["root"], name=side["name"], handoff=True)
             self.assertEqual([m["body"] for m in inbox["messages"]], ["TEST_ONLY_不要注入提示"])
             self.call("ack", **project, name=side["name"], ids=[result["message_id"]])
         self.assertFalse(self.call("finish", **project, name=c["name"], summary="test")["still_running"])

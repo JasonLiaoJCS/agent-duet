@@ -1876,7 +1876,7 @@ def project_id_of(root):
         path = Path(root).expanduser().resolve(strict=True) / ".agent-duet" / "state.sqlite3"
         if not path.is_file():
             return None
-        db = sqlite3.connect("file:%s?mode=ro" % path.as_posix(), uri=True, timeout=5)
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
             row = db.execute("SELECT id FROM project WHERE singleton=1").fetchone()
             return row[0] if row else None
