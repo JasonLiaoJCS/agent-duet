@@ -1575,6 +1575,8 @@ def doctor_fix():
 REPOSITORY = "JasonLiaoJCS/agent-duet"
 GUIDE = [
     # (the user's situation, what they can say, what the agent does)
+    ("重開後找回搭檔", "找回我的配對", "duet_pair action=lookup with your session UUID, then duet_inbox handoff=true"),
+    ("取消等待", "撤回配對碼 0427", "duet_pair action=cancel with your own pending code"),
     ("兩邊輸入同一組數字", "開配 0427", "duet_pair with the same code on both sides, then duet_inbox"),
     ("第一次在這個專案使用", "用 agent-duet 配對這個專案：<完整路徑>。目標：<要完成的事>",
      "duet_doctor fix=true, then duet_join with the session UUID; verify both directions once"),
@@ -2153,7 +2155,7 @@ S = {"type": "string"}
 I = {"type": "integer"}
 ROOT = {"type": "string", "description": "Absolute shared collaboration project root. All peers must use the SAME path."}
 DEFS = {
-    "pair": ("開配 0427 / Pair two existing conversations by the same local numeric code. Preserve leading zeros. Omit code to generate one. Pass your real session UUID and only a known project root. One side can supply the root. With neither root this creates a private mailbox only. Wait up to 45 seconds for the other side.", {"provider":{"enum":["codex","claude"]}, "session":S, "code":S, "root":ROOT, "goal":S, "wait_seconds":I}, ["provider"]),
+    "pair": ("開配 0427 / Pair two existing conversations by the same local numeric code. Preserve leading zeros. Omit code to generate one. Pass your real session UUID and only a known project root. One side can supply the root. With neither root this creates a private mailbox only. Wait up to 45 seconds for the other side. action=lookup recovers existing pairs for this session without waking them. action=cancel withdraws your pending code.", {"action":{"enum":["match","lookup","cancel"]}, "provider":{"enum":["codex","claude"]}, "session":S, "code":S, "root":ROOT, "goal":S, "wait_seconds":I}, ["provider"]),
     "native_bind": ("Bind YOUR actual original desktop/CLI conversation to this project. Codex address=thread UUID; Claude address=exact ListAgents address with disambiguating identifier. Binding alone is not delivery verification.", {"root":ROOT,"name":S,"session":S,"address":S,"title":S},["root","name","session"]),
     "native_start": ("Enable a bounded native conversation pair after BOTH sessions joined and bound themselves. Optional: the first native_wake starts a pairing with the defaults. Use this to set limits or resume after a stop. Defaults 40 wakes and USD 2 courier estimate per rolling 8-hour window; the pairing itself never expires and survives restarts. This does not cap original conversation token usage.",{"root":ROOT,"name":S,"peer":S,"max_wakes":I,"max_hours":{"type":"number"},"courier_budget_usd":{"type":"number"}},["root","name","peer"]),
     "native_wake": ("Notify the bound original conversation of a durable message via codex queue or a Claude native-message courier. Call after send, and only when the peer is stopped and must act now. run_id is optional: the current pairing is used, and the first wake between two bound conversations creates it. Never equate queued/attempted with processed; verify reply/ack. Idempotent per message; timeout is ambiguous and not automatically retried.",{"root":ROOT,"name":S,"run_id":S,"message_id":I},["root","name","message_id"]),

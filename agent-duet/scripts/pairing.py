@@ -11,6 +11,7 @@ import time
 import uuid
 
 import native
+import steer
 
 TTL = 600
 
@@ -72,9 +73,48 @@ def _match(d, first, second, ticket):
                        (sender, recipient, "message", "Agent Duet matched both local requests. "
                         "Check the shared task and acknowledge this pairing notice. No new authorization.", key, now))
             ids.append(db.execute("SELECT id FROM messages WHERE sender=? AND dedupe=?", (sender, key)).fetchone()[0])
-        return dict(root=str(root), project_id=project["id"], goal=project["goal"],
+        return dict(root=str(root), project_id=project["id"], project_name=project["name"], goal=project["goal"],
                     goal_check=any(s["goal"] and s["goal"] != project["goal"] for s in (first, second)),
                     names=names, messages=ids, mailbox_only=not (first["root"] or second["root"]))
+
+
+def lookup(d, provider, session):
+    """Recover this exact session, even with hooks disabled. Never start a timer or resume a project."""
+    registry = d.user_dir() / "sessions" / f"{provider}-{session}.json"
+    try:
+        projects = json.loads(registry.read_text(encoding="utf8"))["projects"]
+    except (OSError, ValueError, TypeError, KeyError):
+        projects = []
+    found, missing = [], 0
+    for entry in projects if isinstance(projects, list) else []:
+        try:
+            root = Path(entry["root"]).resolve(strict=True)
+            path = (root / ".agent-duet" / "state.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(path, uri=True, timeout=.5)) as db:
+                db.row_factory = sqlite3.Row
+                project = db.execute("SELECT * FROM project WHERE id=? AND root=?",
+                                     (entry["project_id"], os.path.normcase(str(root)))).fetchone()
+                participant = db.execute("SELECT name FROM peers WHERE provider=? AND session=? ORDER BY seen DESC LIMIT 1",
+                                         (provider, session)).fetchone()
+                if not project or not participant:
+                    missing += 1
+                    continue
+                name = participant["name"]
+                names = d.own_names(db, name)
+                peer, state = None, "unpaired"
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_run'").fetchone():
+                    run = db.execute("SELECT * FROM native_run").fetchone()
+                    if run and (run["first_peer"] in names or run["second_peer"] in names):
+                        peer = run["second_peer"] if run["first_peer"] in names else run["first_peer"]
+                        state = run["state"]
+                pending, unread = db.execute(
+                    "SELECT COUNT(*),COUNT(*)-COUNT(seen) FROM messages WHERE recipient IN (%s) AND ack IS NULL" %
+                    ",".join("?" for _ in names), names).fetchone()
+                found.append(dict(root=str(root), project_id=project["id"], project_name=project["name"],
+                                  name=name, peer=peer, state=state, pending=pending, unread=unread))
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            missing += 1
+    return dict(projects=found, unavailable=missing)
 
 
 def pair(d, args):
@@ -85,7 +125,12 @@ def pair(d, args):
         "CODEX_THREAD_ID" if provider == "codex" else "CLAUDE_CODE_SESSION_ID"))
     if not session:
         raise ValueError("Pass your actual conversation UUID as session")
-    code = args.get("code", f"{secrets.randbelow(1000000):06d}")
+    action = args.get("action", "match")
+    if action == "lookup":
+        return lookup(d, provider, session)
+    if action not in ("match", "cancel") or (action == "cancel" and "code" not in args):
+        raise ValueError("Use match, lookup, or cancel with a pending code")
+    code = args.get("code", "000000")
     if not isinstance(code, str) or not re.fullmatch("[0-9]{1,32}", code):
         raise ValueError("Use 1–32 digits as text, including any leading zeros")
     root = None
@@ -108,7 +153,25 @@ def pair(d, args):
             reg.execute("BEGIN IMMEDIATE")
             now = time.time()
             reg.execute("DELETE FROM tickets WHERE expires<=?", (now,))
+            if "code" not in args:
+                for _ in range(16):
+                    code = f"{secrets.randbelow(1000000):06d}"
+                    key = hashlib.sha256(code.encode()).hexdigest()
+                    if not reg.execute("SELECT 1 FROM tickets WHERE key=?", (key,)).fetchone():
+                        break
+                else:
+                    raise ValueError("Could not allocate an unused code. Choose a numeric code.")
             row = reg.execute("SELECT expires,data FROM tickets WHERE key=?", (key,)).fetchone()
+            if action == "cancel":
+                if not row:
+                    return {"status": "expired"}
+                pending = json.loads(row[1])["sides"]
+                if len(pending) != 1:
+                    raise ValueError("Already paired. Use duet_finish for that project.")
+                if (pending[0]["provider"], pending[0]["session"]) != (provider, session):
+                    raise ValueError("Only the original conversation can withdraw this code")
+                reg.execute("DELETE FROM tickets WHERE key=?", (key,))
+                return {"status": "cancelled"}
             if not row:
                 data = dict(ticket=uuid.uuid4().hex, sides=[side])
                 expires = now + TTL
@@ -128,6 +191,8 @@ def pair(d, args):
                 sides.append(side)
             elif sides[index]["session"] != session:
                 raise ValueError("Code already claimed by a different session. Choose another code.")
+            elif "match" in data and root and Path(root) != Path(data["match"]["root"]):
+                raise ValueError("Code already paired on another root. Use a new code.")
             elif not index and "match" not in data:
                 if root:
                     first["root"] = root
@@ -151,8 +216,17 @@ def pair(d, args):
                   incoming_id=ids[1-index], outgoing_id=ids[index], verified=False,
                   next="Read duet_inbox, acknowledge the pairing notice and agree on scope before work.")
     if new_match:
-        d.keep_out_of_git(Path(match["root"]))
-        if data.get("waiting_until", 0) <= time.time() and not match["mailbox_only"]:
+        result["git"] = d.keep_out_of_git(Path(match["root"]))
+        failed = []
+        for participant, name in zip(data["sides"], names):
+            who, sid = participant["provider"], participant["session"]
+            if not steer.register(who, sid, match["root"], match["project_id"], name, match["project_name"]):
+                failed.append(name)
+            else:
+                steer.mark(who, sid)
+        if failed:
+            result["hook_registration_failed"] = failed
+        if data.get("waiting_until", 0) <= time.time():
             try:
                 result["wake"] = d.dispatch("native_wake", dict(root=match["root"], project_id=match["project_id"],
                                                                name=names[1], message_id=ids[1]))

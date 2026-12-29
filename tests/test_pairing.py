@@ -65,7 +65,22 @@ class PairingTests(unittest.TestCase):
         self.assertRegex(one["code"], "^[0-9]{6}$")
         two = self.pair(dict(provider="codex", session=self.c["session"], code=one["code"]))
         self.assertTrue(two["mailbox_only"])
-        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_withdraw_code_and_recover_original_session(self):
+        self.pair(self.a)
+        with self.assertRaises(ValueError):
+            self.pair(dict(self.c, action="cancel"))
+        self.assertEqual(self.pair(dict(self.a, action="cancel"))["status"], "cancelled")
+        a, c = self.link()
+        query = dict(action="lookup", provider="codex", session=self.c["session"])
+        found = self.pair(query)["projects"]
+        self.assertEqual([x["peer"] for x in found], [a["name"]])
+        self.assertEqual(found[0]["pending"], 1)
+        duet.dispatch("native_stop", dict(self.base, name=c["name"]))
+        self.assertEqual(self.pair(query)["projects"][0]["state"], "paused")
+        self.assertFalse(self.pair(dict(query, session=str(uuid.uuid4())))["projects"])
+        self.assertEqual(len(self.calls), 1)
 
     def test_concurrent_registration_no_worker_or_wake(self):
         with ThreadPoolExecutor(2) as pool:
