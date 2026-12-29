@@ -542,6 +542,8 @@ def deliver(root, db, message_id, schedule_id=None):
                               root, root / ".agent-duet", db, project)
         db.commit()
         status = str(woke.get("status"))
+        if status == "already_acknowledged":
+            return "not_sent: check-in already closed"
         if status in ("not_sent", "failed", "cooldown", "limit_reached", "courier_budget_reached"):
             return "mailbox only: " + status + ((" (" + str(woke["error"])[:160] + ")") if woke.get("error") else "")
         if status in ("unknown", "sending"):
