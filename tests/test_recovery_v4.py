@@ -27,6 +27,27 @@ class Recovery(Case):
         self.assertIn("could not be sent", self.mail("c")[-1]["body"])
         self.assertIn("nothing changed", self.fire(30)["result"])
 
+    def test_one_early_relief_check_only_on_explicit_non_delivery(self):
+        self.call("schedule", name="a", preset="alternate")
+        with patch.object(native, "operate", return_value={"status":"not_sent"}):
+            self.fire(60)
+            plan = self.data()
+            self.assertEqual(plan["next_who"], "claude")
+            self.assertEqual(plan["next_due"], self.clock[0]+600)
+            self.fire(10)
+            self.assertEqual(self.data()["next_due"], self.clock[0]+3600)
+        with patch.object(native, "operate", return_value={"status":"unknown"}):
+            self.fire(60)
+            self.assertEqual(self.data()["next_due"], self.clock[0]+3600)
+
+    def test_recovery_honors_read_receipts_and_strict_scale(self):
+        self.call("schedule", name="a", mode="adaptive", first_who="codex", around_minutes=60, strict=True)
+        with patch.object(native, "operate", return_value={"status":"not_sent"}):
+            self.fire(45)
+            self.assertEqual(self.data()["next_due"], self.clock[0]+1800)
+        self.call("inbox", name="c")
+        self.assertIn("already picked up", self.fire(30)["result"])
+
     def test_stop_retires_stale_tasks_preserving_user_mail(self):
         self.call("schedule", name="a")
         self.fire(60)

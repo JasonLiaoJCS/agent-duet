@@ -324,6 +324,8 @@ def operate(op, a):
                 clamped = min(high, max(low, minutes))
                 note = "The user asked for about every %g minutes, so %g was adjusted to %g." % (data["around_minutes"], minutes, clamped)
                 minutes = clamped
+            data.pop("recovery", None)
+            data.pop("recover_message", None)
             data.update(next_who=who, next_due=now + minutes * 60, next_reason=str(a.get("reason") or "")[:300],
                         awaiting_next=False, rev=int(data.get("rev", 0)) + 1)
             save(db, data)
@@ -432,19 +434,14 @@ def check_in_text(data, number, project, missed=0, why=None):
         lines.append(why)
     if missed:
         lines.append("%d earlier check-in(s) were not picked up and are replaced by this one." % missed)
-    lines += ["Do, in this order: read duet_inbox; look at what actually changed since the last check (results, logs, the latest checkpoint); "
-              "move the work forward or fix what is stuck; leave the peer one batched handoff; save a checkpoint.",
-              "If nothing needs doing, say so in one line and end the turn; do not invent work.",
-              "Wake the peer now only if it must act before its own next check-in."]
+    lines.append("Check duet_inbox and changed results. Act only within scope. Record findings, or acknowledge and stop if unchanged.")
     if data.get("mode") == "adaptive":
         low, high = bounds(data)
         if data.get("around_minutes") and not data.get("around_strict"):
-            lines.append("The user's rough scale is a check about every %g minutes. It tells you how much they want to spend, "
-                         "not a rule: go faster or much slower than that whenever the task calls for it." % data["around_minutes"])
-        lines.append("Before you finish, call duet_schedule_next with who should check next, in how many minutes (%d to %d), and why: "
-                     "sooner while things are moving or fragile, later while a long run is simply in progress. "
-                     "If you do not, the other side checks in %d minutes." % (round(low), round(high), data["pattern"][0][1]))
-    lines.append("When the goal is met and reviewed, end everything with duet_finish.")
+            lines.append("The rough scale is a check about every %g minutes." % data["around_minutes"])
+        lines.append("Default: other side in %g min. Use duet_schedule_next only to change this (%g–%g min, who, reason)." %
+                     (data["pattern"][0][1], low, high))
+    lines.append("If reviewed and complete, use duet_finish.")
     return "\n".join(lines)
 
 
@@ -459,6 +456,8 @@ def prepare(root, db, data, now, watch_fp=None):
         recipient = participant(db, who)
     data["ticks"] = int(data.get("ticks", 0)) + 1
     entry = {"at": now, "who": who, "tick": data["ticks"]}
+    if data.pop("recovery", False):
+        entry["recovery"] = True
     step_minutes = data["pattern"][data["index"] % len(data["pattern"])][1]
     paused = None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_run'").fetchone():
@@ -487,7 +486,11 @@ def prepare(root, db, data, now, watch_fp=None):
                 why = "The watched files changed since the last check: " + ", ".join(data["watch"])
             elif quiet_for >= data.get("max_quiet", 4 * 3600):
                 why = "The watched files have not changed for %d minutes; check that the run is still alive." % round(quiet_for / 60)
-        if now - seen < min(15, step_minutes / 3) * 60:
+        if entry.get("recovery") and not db.execute(
+                "SELECT 1 FROM messages WHERE id=? AND ack IS NULL AND seen IS NULL",
+                (data.pop("recover_message", None),)).fetchone():
+            entry["result"] = "skipped: previous check already picked up"
+        elif now - seen < min(15, step_minutes / 3) * 60:
             # It used the bridge minutes ago, so it is in the middle of a turn. A wake would only queue a second one.
             entry["result"] = "skipped: that conversation was active %d minutes ago" % round((now - seen) / 60)
         elif data.get("watch") and not why:
@@ -495,6 +498,9 @@ def prepare(root, db, data, now, watch_fp=None):
             entry["result"] = "skipped: nothing changed in the watched files"
         else:
             number = int(data.get("checks_done", 0)) + 1
+            step = data["pattern"][(data["index"] + 1) % len(data["pattern"])][1]
+            if number >= data["max_checks"] or now + step*60 >= data["until"]:
+                why = ((why + " ") if why else "") + "Last planned check. Report any remaining work. Do not extend automatically."
             # One open check-in per side: an older one that was never picked up is replaced, not piled up.
             replaced = db.execute("UPDATE messages SET ack=? WHERE sender='scheduler' AND recipient=? AND kind='task' AND ack IS NULL",
                                   (now, recipient)).rowcount
@@ -512,7 +518,7 @@ def prepare(root, db, data, now, watch_fp=None):
                 # while that side was busy is still pending at the next check.
                 data["watch_fp"] = current
             data.pop("undelivered_check", None)
-            entry.update(number=number, message_id=message_id, result="check-in left in the mailbox")
+            entry.update(number=number, message_id=message_id, rev=data.get("rev", 0) + 1, result="check-in left in the mailbox")
     if message_id is None:
         data["skipped"] = int(data.get("skipped", 0)) + 1
     data["history"] = (data.get("history") or [])[-19:] + [entry]
@@ -550,6 +556,16 @@ def record_delivery(data, entry, result):
     entry["result"] = result
     if data.get("watch") and result.startswith(("mailbox only:", "left in the mailbox;")):
         data["undelivered_check"] = entry["message_id"]
+    # One earlier handoff on a definite refusal. Do not add a turn on an
+    # uncertain result or override a schedule_next that landed during delivery.
+    if (result.startswith("mailbox only: not_sent") and not entry.get("recovery")
+            and data.get("state") == "active" and data.get("rev") == entry.get("rev")
+            and data["checks_done"] < data["max_checks"]):
+        candidate = entry["at"] + bounds(data)[0] * 60
+        if candidate < min(data["until"], data["next_due"]):
+            data.update(next_due=candidate, recovery=True, recover_message=entry["message_id"],
+                        next_reason="Previous check-in not sent. Bring the next scheduled check forward once.")
+            entry["recovery_at"] = candidate
 
 
 def fire(root, db, data, now):
@@ -601,6 +617,10 @@ def runner(root, token=None):
                                 "The check-in schedule reached its end (%d checks). If the task is not finished, set it again with duet_schedule." % data["checks_done"],
                                 None, "schedule-%s-end" % (data.get("id") or int(data["started"])), now))
                 db.commit()
+                if os.environ.get("AGENT_DUET_NO_LOGIN_PROMPT") != "1":
+                    duet.notify_user("Agent Duet · 排班已結束",
+                                     "%s 已檢查 %d 次。需要繼續時，請在原對話指定新的排班期間。" %
+                                     (root_path.name, data["checks_done"]))
                 return
             wait = data["next_due"] - now
             message_id, entry = None, None
