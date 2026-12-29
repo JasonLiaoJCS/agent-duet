@@ -2028,6 +2028,8 @@ def operate(op, a, root, state, db):
         if total > len(messages):
             result["next_after_id"] = messages[-1]["id"] if "after_id" in a and messages else 0
         if a.get("handoff"):
+            import delivery_health
+            result["delivery_by_recipient"] = delivery_health.summarize(db, now)
             result["latest_checkpoint"] = (lambda r: dict(r) if r else None)(
                 db.execute("SELECT * FROM checkpoints ORDER BY id DESC LIMIT 1").fetchone())
             result["open_claims"] = [dict(r) for r in db.execute("SELECT * FROM claims WHERE expires>?", (now,))]

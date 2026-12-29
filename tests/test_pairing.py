@@ -113,6 +113,24 @@ class PairingTests(unittest.TestCase):
             self.pair(dict(self.c, code="3"))
         self.assertEqual(duet.dispatch("native_status", self.base)["run"]["state"], "paused")
 
+    def test_handoff_distinguishes_resume_warning_from_receipt(self):
+        a, c = self.link()
+        db = sqlite3.connect(self.root / ".agent-duet/state.sqlite3")
+        with db:
+            db.execute("""INSERT INTO native_attempts SELECT id,?,'queued',started,? FROM native_run""",
+                       (c["incoming_id"], '{"stderr":"could not resume thread PRIVATE"}'))
+        db.close()
+        def stats():
+            return duet.dispatch("inbox", dict(self.base, name=a["name"], handoff=True, peek=True))["delivery_by_recipient"]["codex"]
+        result = stats()
+        self.assertEqual(result["open_unread"], 1)
+        self.assertEqual(result["queue_resume_warnings"], 1)
+        self.assertNotIn("PRIVATE", str(result))
+        duet.dispatch("inbox", dict(self.base, name=c["name"]))
+        result = stats()
+        self.assertEqual(result["read_receipts"], 1)
+        self.assertEqual(result["open_unread"], 0)
+
     def test_prioritize_unread_and_handoff(self):
         a, c = self.link()
         query = dict(self.base, name=a["name"], limit=1)
