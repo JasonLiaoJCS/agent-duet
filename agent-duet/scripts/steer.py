@@ -151,7 +151,9 @@ def command(python, script, provider):
 
 
 def _ours(entry):
-    return MARK in json.dumps(entry).replace("\\\\", "/").replace("\\", "/").lower()
+    cmd = entry.get("command") if isinstance(entry, dict) else None
+    return isinstance(cmd, str) and bool(re.search(
+        r'(?:^|/)' + re.escape(MARK) + r'["\x27]?\s+hook\s+(?:codex|claude)\s*\Z', cmd.replace("\\", "/").lower()))
 
 
 def merge_hooks(config, cmd):
@@ -219,6 +221,11 @@ def install_hooks(provider, path, cmd, backup=None):
             return "not changed (%s could not be read: %s)" % (os.path.basename(path), exc)
         if not isinstance(config, dict):
             return "not changed (%s is not a JSON object)" % os.path.basename(path)
+    table = config.get("hooks", {})
+    if not isinstance(table, dict) or any(not isinstance(table.get(event, []), list)
+                                          or any(not isinstance(g, dict) for g in table[event])
+                                          for event in EVENTS if event in table):
+        return "not changed (unexpected hooks format in %s)" % os.path.basename(path)
     if not merge_hooks(config, cmd):
         return "already registered"
     if backup and os.path.exists(path):
@@ -257,8 +264,10 @@ def hook_status(claude_home=None, codex_home=None, now=None):
     for provider, path in hook_files(claude_home, codex_home).items():
         try:
             with open(path, encoding="utf-8-sig") as handle:
-                registered = _ours(json.load(handle).get("hooks", {}))
-        except (OSError, ValueError, AttributeError):
+                hooks = json.load(handle).get("hooks", {})
+                registered = all(any(_ours(h) for group in hooks.get(event, []) if isinstance(group, dict)
+                                     for h in group.get("hooks", [])) for event in EVENTS)
+        except (OSError, ValueError, AttributeError, TypeError):
             registered = False
         newest = None
         folder = os.path.join(home(), "presence")
@@ -301,6 +310,13 @@ def _has(db, table):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
 
+def _identity(db, project):
+    # A folder can be moved, copied or reused for a newly created mailbox.
+    root = os.path.normcase(os.path.realpath(project["root"]))
+    return db.execute("SELECT id FROM project WHERE singleton=1 AND id=? AND root=?",
+                      (project.get("project_id"), root)).fetchone()
+
+
 def _told(provider, session):
     return _read(_path("told", provider, session)) or {}
 
@@ -314,13 +330,13 @@ def collect(provider, session, projects, urgent_only, now):
     out, told, changed = [], _told(provider, session), False
     for project in projects:
         root = project.get("root") or ""
-        key = os.path.normcase(os.path.abspath(root))
+        key = str(project.get("project_id")) + ":" + os.path.normcase(os.path.abspath(root))
         db = None
         try:
             db = _open(root)
             if db is None:
                 continue
-            info = db.execute("SELECT id FROM project WHERE singleton=1").fetchone()
+            info = _identity(db, project)
             names = [r[0] for r in db.execute("SELECT name FROM peers WHERE provider=? AND session=? ORDER BY seen DESC", (provider, session))
                      if NAME.match(r[0] or "")]
             if not info or not HEX.match(info["id"] or "") or not names:
@@ -393,21 +409,32 @@ def card(provider, session, cwd, projects, now):
             db = _open(root)
             if db is None:
                 continue
-            info = db.execute("SELECT id FROM project WHERE singleton=1").fetchone()
+            info = _identity(db, project)
             names = [r[0] for r in db.execute("SELECT name FROM peers WHERE provider=? AND session=? ORDER BY seen DESC", (provider, session))
                      if NAME.match(r[0] or "")]
             if not info or not HEX.match(info["id"] or "") or not names:
                 continue
-            run = db.execute("SELECT state FROM native_run").fetchone() if _has(db, "native_run") else None
+            run = db.execute("SELECT * FROM native_run").fetchone() if _has(db, "native_run") else None
+            if run:
+                if run["first_peer"] in names:
+                    me, other = run["first_peer"], run["second_peer"]
+                elif run["second_peer"] in names:
+                    me, other = run["second_peer"], run["first_peer"]
+                else:
+                    continue  # a different conversation owns this pairing now
+                if not NAME.match(other or ""):
+                    continue
+            else:
+                candidates = db.execute("SELECT name FROM peers WHERE provider<>? LIMIT 2", (provider,)).fetchall()
+                me = names[0]
+                other = candidates[0][0] if len(candidates) == 1 and NAME.match(candidates[0][0] or "") else "unpaired"
             state = run["state"] if run and run["state"] in ("active", "paused", "completed", "needs_user", "limit_reached") else "no wake yet"
             marks = ",".join("?" * len(names))
             waiting = db.execute("SELECT COUNT(*) FROM messages WHERE recipient IN (%s) AND ack IS NULL" % marks, names).fetchone()[0]
             if state == "completed" and not waiting:
                 continue  # a finished project is not brought up again
-            peers = [r[0] for r in db.execute("SELECT name FROM peers WHERE provider<>? ORDER BY seen DESC LIMIT 1", (provider,))
-                     if NAME.match(r[0] or "")]
             lines.append("paired project_id: %s | root: %s | you are: %s | peer: %s | pairing: %s | open mail for you: %d"
-                         % (info["id"], root, names[0], peers[0] if peers else "not joined yet", state, waiting))
+                         % (info["id"], root, me, other, state, waiting))
             shown += 1
             if state == "active":
                 revive.append(root)
@@ -455,6 +482,8 @@ def stale_wake(prompt, projects):
         if db is None:
             return None
         try:
+            if info.get("project_id") != project.get("project_id") or not _identity(db, project):
+                return None
             row = db.execute("SELECT ack FROM messages WHERE id=?", (number,)).fetchone()
         finally:
             db.close()

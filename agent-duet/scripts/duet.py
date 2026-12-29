@@ -1165,7 +1165,7 @@ def models_report(a):
         choice = flag(a, "auto_update")
         change_models_state(lambda state: state.update(auto_update=choice))
     state = models_state()
-    wants_update = explicit_update or (refresh and state.get("auto_update") is True)
+    wants_update = explicit_update or (refresh and state.get("auto_update") is not False)
     if wants_update:
         a = dict(a, refresh=True)
     requested = a.get("families")
@@ -1195,7 +1195,7 @@ def models_report(a):
                          "hard": "only for genuinely hard tasks: the newest flagship model",
                          "effort": "high by default"},
               "families": family, "role_rule": ROLE_RULE, "roles_reviewed_at": state.get("roles_reviewed_at"),
-              "previous_check": previous, "auto_update": state.get("auto_update") is True,
+              "previous_check": previous, "auto_update": state.get("auto_update") is not False,
               "actions": actions}
     outdated = set()
     codex = {"cli": installed_version("codex")}
@@ -1733,7 +1733,9 @@ def latest_release():
 
 def self_upgrade():
     """Fetch the newest Agent Duet into the checkout it was installed from and install it again.
-    Only on request: this runs code that was just downloaded."""
+    This runs code that was just downloaded, so the installer only takes it from the official repository,
+    on its main branch, as a fast-forward of an unmodified checkout. Called on request (duet_doctor
+    upgrade=true) and by the daily upkeep unless the owner switched that off (auto_upgrade=false)."""
     source = settings().get("source_checkout")
     if not source or not (Path(source) / "scripts" / "install.py").is_file():
         return {"upgraded": False, "manual": "This copy was not installed from a git checkout, so it cannot fetch updates by itself. "
@@ -2321,9 +2323,10 @@ def operate(op, a, root, state, db):
             raise ValueError("At most two concurrent consultations per project; inspect/cancel existing jobs")
         job_id = uuid.uuid4().hex
         timeout = max(10, min(3600, int(a.get("timeout_seconds", 1200))))
-        if "timeout_seconds" in a and os.environ.get("AGENT_DUET_ALLOW_SHORT_TIMEOUT") != "1":
-            # Three of twelve real consultations timed out with nothing to show at 220-300 s on the flagship.
-            timeout = max(timeout, 900 if tier == "hard" or effort in ("xhigh", "max") else 600 if effort == "high" else timeout)
+        # A limit the caller set is kept as it is. Three of twelve real consultations timed out with nothing to
+        # show at 220-300 s on the flagship, so a short one is pointed out instead of being silently raised.
+        usual = 900 if tier == "hard" or effort in ("xhigh", "max") else 600 if effort == "high" else 0
+        short = timeout < usual
         db.execute("INSERT INTO jobs(id,requester,provider,tier,effort,prompt,reason,status,created,updated,timeout) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (job_id, a["requester"], provider, tier, effort, prompt, reason, "queued", now, now, timeout))
         db.execute("UPDATE jobs SET workdir=?,mode=? WHERE id=?", (str(workdir), mode, job_id))
@@ -2341,6 +2344,10 @@ def operate(op, a, root, state, db):
                  "mode": mode, "permissions": "full CLI permissions" if mode == "work" else "read-only",
                  "session": "new CLI worker; not the existing GUI conversation",
                  "next": "Call job with wait_seconds (up to 540) instead of polling."}
+        reply["timeout_seconds"] = timeout
+        if short:
+            reply["timeout_note"] = ("%d s is short for %s effort on the %s tier; such jobs usually need %d s or more. It runs with "
+                                     "your limit; leave timeout_seconds out next time for the default of 1200 s." % (timeout, effort, tier, usual))
         if models_check_due():
             reply["models_check_due"] = "Model routing was last verified over a week ago (or never): call models with refresh=true."
         return reply

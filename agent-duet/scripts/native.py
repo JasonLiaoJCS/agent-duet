@@ -113,7 +113,7 @@ def _reachability(d, root, db):
 def compact_result(result):
     keys=('status','exit_code','processed_by_recipient','resume_requested','reported_cost_usd',
           'models','sent','budget_note','account_limit','delivery','peer_state','also','note','fix','reason',
-          'user_notified','courier_models_tried','turn_id','transport')
+          'user_notified','courier_models_tried','turn_id','transport','resume_failed')
     out={k:result[k] for k in keys if k in result}
     for k in ('response','stdout','stderr','error'):
         if result.get(k): out[k]=str(result[k])[:1000]
@@ -561,15 +561,20 @@ def operate(d, op, a, root, state, db, project):
                 row=db.execute('SELECT m.ack,m.seen,r.state,r.id FROM messages m LEFT JOIN native_run r ON 1=1 WHERE m.id=?',(msg['id'],)).fetchone()
                 return bool(row) and not row['ack'] and not row['seen'] and row['state']=='active' and row['id']==run['id']
             result=codex_steer(d,root,binding['session'],text,still_wanted)   # a real turn/steer when the app server can be reached
+            if result is None and not still_wanted():
+                # Read, acknowledged or stopped while the steer route was being tried: nothing is queued after that.
+                result={'status':'not_sent','sent':False,'processed_by_recipient':False,
+                        'error':'the message was read or the collaboration stopped before this wake went out'}
             if result is None:
                 r=subprocess.run(transport+['queue']+resume+['--thread',binding['session'],'--message',text],
                                  cwd=root,capture_output=True,text=True,encoding='utf-8',timeout=30,creationflags=d.FLAGS)
                 result={'status':'queued' if r.returncode==0 else 'failed','stdout':r.stdout[-3000:],
                         'stderr':r.stderr[-2000:],'resume_requested':bool(resume),'processed_by_recipient':False}
                 if resume and 'could not resume' in (r.stderr or ''):
-                    _PROBED[tuple(transport)]=(time.time(),[])   # no local daemon: the app picks the queue up by itself
-                    result['stderr']=''
-                    result['resume_requested']=False
+                    # No local daemon to resume on: the desktop app picks the queue up by itself. The diagnosis is
+                    # kept as it came; the next wake simply does not ask for a resume again.
+                    _PROBED[tuple(transport)]=(time.time(),[])
+                    result['resume_failed']=True
                 if r.returncode==0:
                     result['delivery']=('Queued for the Codex thread: it starts a turn when the thread is idle and open in the app. '
                                         'Its reply or acknowledgment is the proof.')

@@ -144,6 +144,12 @@ def upgrade_source(source):
     if origin.returncode or not is_official(origin.stdout):
         raise SystemExit("--upgrade only fetches from the official repository, and this checkout's origin is %s. Nothing was changed.\n"
                          "Update it yourself with git, then run the installer without --upgrade." % (origin.stdout.strip() or "not set"))
+    branch = run("rev-parse", "--abbrev-ref", "HEAD")
+    if branch.returncode or branch.stdout.strip() != OFFICIAL_BRANCH:
+        # Someone is working in this checkout: never pull the release branch into their branch.
+        raise SystemExit("This checkout is on branch %s, not %s, so --upgrade stopped before fetching. Nothing was changed.\n"
+                         "Switch to %s, or run the installer without --upgrade to install this copy as it is."
+                         % (branch.stdout.strip() or "?", OFFICIAL_BRANCH, OFFICIAL_BRANCH))
     dirty = run("status", "--porcelain", "--untracked-files=normal")   # an untracked file would be installed too
     if dirty.returncode or dirty.stdout.strip():
         raise SystemExit("This checkout has local changes, so --upgrade stopped before fetching. Nothing was changed.\n"

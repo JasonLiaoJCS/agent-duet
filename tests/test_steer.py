@@ -268,11 +268,15 @@ class ForgivingTests(Pair):
                               capture_output=True, text=True, encoding='utf-8', timeout=60)
         self.assertEqual(json.loads(done.stdout)['project']['id'], self.pid, done.stderr)
 
-    def test_a_hard_consultation_is_not_given_too_little_time(self):
+    def test_a_short_limit_on_a_hard_consultation_is_kept_and_pointed_out(self):
         with patch.object(duet, 'popen') as spawn, patch.object(duet, 'process_birth', return_value='1'):
             spawn.return_value = type('P', (), {'pid': 4242})()
             job = self.call('consult', requester='a', provider='codex', prompt='prove it', tier='hard', reason='a proof', timeout_seconds=240)
-        self.assertEqual(self.call('job', job_id=job['job_id'])['timeout'], 900)
+            usual = self.call('consult', requester='a', provider='claude', prompt='look')
+        self.assertEqual((job['timeout_seconds'], self.call('job', job_id=job['job_id'])['timeout']), (240, 240))   # the caller's limit stands
+        self.assertIn('900 s or more', job['timeout_note'])
+        self.assertEqual(usual['timeout_seconds'], 1200)
+        self.assertNotIn('timeout_note', usual)
 
     def test_finish_forgets_the_project_and_names_only_real_peers(self):
         self.call('join', name='helper', provider='codex', session='one-off', project_name='Secret project name', goal='Secret goal text')
