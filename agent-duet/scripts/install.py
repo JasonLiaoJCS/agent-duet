@@ -33,13 +33,65 @@ def copy_skill(source, destination):
     old = None
     if destination.exists():
         old = backup_root / ("skill-" + str(time.time_ns()))
-        destination.rename(old)
+        try:
+            destination.rename(old)
+        except OSError:
+            # The folder is in use: a bridge, a hook or a shell of an open conversation is running from it,
+            # which on Windows blocks moving the folder. That is the normal state while both apps are open,
+            # so update the files in place instead of failing the upgrade.
+            try:
+                update_in_place(staged, destination, old)
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
+            return "updated in place (the folder was in use)"
     try:
         staged.rename(destination)
     except Exception:
         if old is not None:
             old.rename(destination)
         raise
+    return "replaced"
+
+KEPT_ON_UPDATE = ("settings.json",)
+
+def replace_file(source, target, tries=20):
+    """Put one file in place atomically; a file that is being read for a moment is retried."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".agent-duet-tmp")
+    shutil.copy2(source, tmp)
+    for attempt in range(tries):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.15)
+
+def update_in_place(staged, destination, old):
+    """Same result as swapping the folder, file by file. The previous copy is saved first; the bridge
+    itself goes last, so a running conversation switches version only when everything else is there."""
+    shutil.copytree(destination, old, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.agent-duet-tmp"))
+    fresh = sorted(p.relative_to(staged) for p in staged.rglob("*") if p.is_file())
+    last = Path("scripts") / "duet.py"
+    for relative in [p for p in fresh if p != last] + [p for p in fresh if p == last]:
+        replace_file(staged / relative, destination / relative)
+    wanted = {p.as_posix() for p in fresh}
+    for path in sorted(destination.rglob("*"), reverse=True):
+        relative = path.relative_to(destination)
+        if "__pycache__" in relative.parts or relative.as_posix() in KEPT_ON_UPDATE:
+            continue
+        try:
+            if path.is_file() and relative.as_posix() not in wanted:
+                path.unlink()          # a file the new version no longer has; its copy is in the backup
+            elif path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+        except OSError:
+            pass                        # in use: a leftover file is harmless, a failed upgrade is not
 
 def run(args, env=None):
     result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=45, creationflags=FLAGS)
@@ -368,9 +420,11 @@ def main():
         settings.pop("source_checkout", None)
     result = {"skills": [], "backups": [], "default_consult_mode": mode}
     for dest in (codex_dest, claude_dest):
-        copy_skill(source, dest)
+        how = copy_skill(source, dest)
         write_settings(dest, settings)
         result["skills"].append(str(dest))
+        if how and how != "replaced":
+            result.setdefault("skill_update", {})[str(dest)] = how
     codex_env = dict(os.environ, CODEX_HOME=str(args.codex_home))
     claude_env = dict(os.environ)
     if custom_claude_home is not None:

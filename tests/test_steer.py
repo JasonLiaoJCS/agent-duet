@@ -344,6 +344,38 @@ class HookSetupTests(unittest.TestCase):
             self.assertFalse(status['codex']['registered'])
 
 
+class InstallWhileInUseTests(unittest.TestCase):
+    def test_an_upgrade_succeeds_while_the_skill_folder_is_in_use(self):
+        import install
+        with tempfile.TemporaryDirectory() as folder:
+            source, dest = Path(folder) / 'src' / 'agent-duet', Path(folder) / 'home' / 'skills' / 'agent-duet'
+            for base, version in ((source, 'new'), (dest, 'old')):
+                (base / 'scripts').mkdir(parents=True)
+                (base / 'SKILL.md').write_text('---\nname: agent-duet\n---\n' + version, encoding='utf-8')
+                (base / 'scripts' / 'duet.py').write_text(version, encoding='utf-8')
+            (source / 'scripts' / 'steer.py').write_text('added in the new version', encoding='utf-8')
+            (dest / 'scripts' / 'gone.py').write_text('removed in the new version', encoding='utf-8')
+            (dest / 'settings.json').write_text('{"default_mode": "work"}', encoding='utf-8')
+            real = Path.rename
+
+            def rename(self, target):
+                if self == dest:        # what Windows does while a bridge or a hook runs from the folder
+                    raise PermissionError(5, 'Access is denied')
+                return real(self, target)
+            with patch.object(Path, 'rename', rename):
+                how = install.copy_skill(source, dest)
+            self.assertIn('in place', how)
+            self.assertEqual((dest / 'scripts' / 'duet.py').read_text(encoding='utf-8'), 'new')
+            self.assertTrue((dest / 'scripts' / 'steer.py').is_file())
+            self.assertFalse((dest / 'scripts' / 'gone.py').exists())
+            self.assertEqual(json.loads((dest / 'settings.json').read_text(encoding='utf-8')), {'default_mode': 'work'})   # the owner's choices stay
+            backups = list((Path(folder) / 'home' / 'agent-duet-backups').glob('skill-*'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / 'scripts' / 'duet.py').read_text(encoding='utf-8'), 'old')              # and the old copy is kept
+            self.assertEqual(list((Path(folder) / 'home' / 'agent-duet-backups').glob('staging-*')), [])
+            self.assertEqual(install.copy_skill(source, dest), 'replaced')                                         # not in use: the ordinary swap
+
+
 class UpkeepTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
