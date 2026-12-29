@@ -9,9 +9,19 @@ foreach ($candidate in @(@("py", "-3"), @("python"), @("python3"))) {
 }
 if (-not $python) { throw "Python 3.10+ is needed. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this again." }
 if (Test-Path (Join-Path $dir ".git")) {
+    $origin = git -C $dir remote get-url origin
+    $branch = git -C $dir branch --show-current
+    $changes = git -C $dir status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0 -or $changes -or $branch -ne "main" -or
+        $origin -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)JasonLiaoJCS/agent-duet(\.git)?/?$') {
+        throw "Expected a clean Agent Duet main checkout at $dir. Nothing was installed. Set AGENT_DUET_DIR to a fresh directory."
+    }
     Write-Host "Updating $dir ..."
-    git -C $dir pull --ff-only
+    git -C $dir pull --ff-only origin main
     if ($LASTEXITCODE -ne 0) { throw "Could not update $dir (git said so above). Nothing was installed." }
+    $local = git -C $dir rev-parse HEAD
+    $upstream = git -C $dir rev-parse FETCH_HEAD
+    if (-not $local -or $local -ne $upstream) { throw "Local commits differ from the official release. Nothing was installed." }
 } else {
     Write-Host "Downloading Agent Duet to $dir ..."
     git clone --depth 1 https://github.com/JasonLiaoJCS/agent-duet.git $dir
@@ -20,5 +30,6 @@ if (Test-Path (Join-Path $dir ".git")) {
 $installer = Join-Path $dir "agent-duet\scripts\install.py"
 $rest = @()
 if ($python.Count -gt 1) { $rest = $python[1..($python.Count - 1)] }
-& $python[0] @rest -X utf8 $installer --auto-update on
+# 4.0 defaults to --auto-update on. Omitting it preserves a previous opt-out.
+& $python[0] @rest -X utf8 $installer
 if ($LASTEXITCODE -ne 0) { throw "The installer reported an error; read the message above." }

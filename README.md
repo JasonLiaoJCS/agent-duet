@@ -1,4 +1,4 @@
-# Agent Duet
+# Agent Duet 4.0
 
 **在 Codex 和 Claude Code 各說一次「開配 0427」，讓兩個原本就開著的對話開始合作。**
 
@@ -106,6 +106,8 @@ flowchart LR
 
 **工作中**　Codex 可透過本機 App Server 的 [`turn/steer`](https://developers.openai.com/codex/app-server/) 將提醒加入指定回合。啟用 hooks 的對話也能在下一次工具呼叫結束時接到提醒。若工具本身要跑二十分鐘，hook 仍要等它回來。這類提醒不另外開一輪。
 
+**自動判斷**　交辦、審查、決策、結果和取消會請求通知對方。一般進度留言不另開回合。等回覆時可用 `duet_wait`，一次最多等 540 秒，期間有新信就返回。
+
 **需要叫醒**　Codex 可用 `codex queue`，Claude Code 則由短暫執行的 CLI 投遞。只要留紀錄時可以指定 `wake=false`。睡眠、關閉對話、未登入或用量受限都會影響喚醒。傳輸結果不明時，不要再寄一封相同的信。
 
 | 看到的狀態 | 能確定的事 |
@@ -156,11 +158,15 @@ Windows 也可執行 `agent-duet\install-windows.cmd`，macOS 和 Linux 可用 `
 
 | 選項 | 用途 |
 |---|---|
+| `--hooks on` / `off` | 啟用或移除兩個客戶端的回合內通知 |
+| `--auto-upgrade on` / `off` | 允許或關閉 Agent Duet 本身的自動升級 |
 | `--auto-update on` / `off` | 允許或關閉過期 CLI 的自動更新 |
 | `--default-mode review` / `work` | 獨立諮詢預設唯讀，或允許修改檔案和執行指令 |
 | `--upgrade` | 從受支援的 Git 安裝來源更新並重新安裝 |
 | `--uninstall` | 移除工具註冊，備份 skill，保留專案信箱與個人狀態 |
 | `--no-login-prompt` / `--json` | 跳過互動登入提示或輸出完整安裝結果 |
+
+**自動維護何時啟動？** 新安裝預設開啟上述三項。使用信箱、查詢進度或加入專案時，會檢查距上次維護是否已超過 24 小時，時間到了才在背景檢查 CLI、可用模型與 Agent Duet 新版。自動升級需要來自官方儲存庫的乾淨 Git 工作目錄。想自行控制版本，可以在安裝時加上 `--auto-update off --auto-upgrade off`。重新安裝會沿用先前的選擇。
 
 **模型怎麼跟上更新？** 另外啟動的 CLI 依日常和旗艦兩種用途選擇模型。Codex 會查可用清單，Claude 使用隨版本更新的系列別名。模型改名、權限不足、特定模型用量耗盡和整個帳號達上限是不同問題。查看實際選擇和降級原因，請說「有模型更新」。原對話採用的模型仍由你在 App 裡選擇。[模型路由](agent-duet/references/models.md)
 
@@ -183,7 +189,7 @@ Windows 也可執行 `agent-duet\install-windows.cmd`，macOS 和 Linux 可用 `
 
 - Agent Duet 使用本機 SQLite 和 stdio MCP，無須為它申請 API key 或開網路連接埠。CLI 仍會將交辦內容與選取的檔案送到各自的模型服務，依帳號方案計費。CLI 更新與版本查詢也會連網。
 - 信件、交班和工作紀錄在專案的 `.agent-duet/`。個人配對登記與模型偏好在 `~/.agent-duet/`。工具會嘗試加入本機 Git 排除清單，已被追蹤的檔案仍需自行確認。分享專案前請檢查這些目錄。
-- 讀寫本機信箱不呼叫模型。叫醒對話、Claude 投遞、諮詢和背景工作可能消耗額度。預設每組搭檔每八小時最多喚醒 40 次，這項限制無法替代帳單上限。
+- 讀寫本機信箱不呼叫模型。叫醒對話、Claude 投遞、諮詢和背景工作可能消耗額度。新配對預設每八小時最多喚醒 80 次，既有配對保留原上限，這項限制無法替代帳單上限。
 - 對方傳來的訊息是工作資料。更改權限、擴大範圍、對外發送仍以使用者授權為準。檔案分工是協議，無法取代 Git 分支或工作樹隔離。
 - Claude Desktop 一般聊天和 Claude Code 的能力不同。WSL、容器、遠端機器或不同帳號也可能看不到同一份登記資料。
 
