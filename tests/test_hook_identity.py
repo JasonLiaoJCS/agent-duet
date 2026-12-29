@@ -11,6 +11,26 @@ from test_steer import steer
 
 
 class Recovery(fixtures.Pair):
+    def test_live_upgrade_repairs_both_bound_routes_on_first_real_use(self):
+        self.call("native_start", name="a", peer="c")
+        for name, provider in (("a", "claude"), ("c", "codex")):
+            steer.unregister(provider, self.ids[name], self.root)
+        self.assertNotIn("hook_index_restored", self.call("inbox", name="c", peek=True))
+        self.assertEqual(set(self.call("inbox", name="a")["hook_index_restored"]), {"a", "c"})
+        self.assertNotIn("hook_index_restored", self.call("inbox", name="c"))
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        self.call("send", sender="a", recipient="c", body="handoff", kind="task")
+        self.assertIn("duet_inbox", str(self.hook("c", "PostToolUse")))
+
+    def test_no_repair_for_paused_or_reused_project(self):
+        self.call("native_start", name="a", peer="c")
+        steer.unregister("claude", self.ids["a"], self.root)
+        steer.register("codex", self.ids["c"], self.root, "0" * 32, "c")
+        self.assertNotIn("hook_index_restored", self.call("inbox", name="a"))
+        self.call("finish", name="a", pause_only=True)
+        steer.unregister("codex", self.ids["c"], self.root)
+        self.assertNotIn("hook_index_restored", self.call("inbox", name="a"))
+
     def test_open_wait_bypasses_queue_without_any_hooks(self):
         from concurrent.futures import ThreadPoolExecutor
         from unittest.mock import patch

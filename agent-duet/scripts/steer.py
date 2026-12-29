@@ -81,6 +81,32 @@ def register(provider, session, root, project_id, name, project_name=""):
         return False
 
 
+def restore_pair(db, root, participant):
+    """Repair a pre-4.0 pair's hook index on real mailbox use. No wake or change to pairing state."""
+    if not _has(db, "native_run") or not _has(db, "native_bindings"):
+        return []
+    canonical = os.path.normcase(os.path.realpath(root))
+    project = db.execute("SELECT id,name FROM project WHERE singleton=1 AND root=?", (canonical,)).fetchone()
+    run = db.execute("SELECT first_peer,second_peer FROM native_run WHERE state='active'").fetchone()
+    if not project or not run or participant not in tuple(run):
+        return []
+    peers = db.execute("SELECT p.provider,p.session,p.name FROM peers p JOIN native_bindings b "
+                       "ON p.name=b.name AND p.session=b.session WHERE p.name IN (?,?)", tuple(run)).fetchall()
+    if len(peers) != 2 or {p[0] for p in peers} != {"codex", "claude"} or not all(stable(p[1]) for p in peers):
+        return []
+    missing = []
+    for provider, session, name in peers:
+        registry = _read(_path("sessions", provider, session)) or {}
+        entries = [e for e in registry.get("projects", []) if isinstance(e, dict)
+                   and os.path.normcase(os.path.abspath(str(e.get("root", "")))) == canonical]
+        if any(e.get("project_id") != project[0] for e in entries):
+            return []  # a path was reused; explicit join is required
+        if not entries:
+            missing.append((provider, session, name))
+    return [name for provider, session, name in missing
+            if register(provider, session, root, project[0], name, project[1])]
+
+
 def unregister(provider, session, root):
     if not stable(session):
         return

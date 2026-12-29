@@ -2055,6 +2055,14 @@ def dispatch(operation, args):
     try:
         with db:
             result = operate(operation, args, root, state, db)
+        if operation in ("send", "inbox") and not args.get("peek"):
+            try:
+                import steer
+                restored = steer.restore_pair(db, root, args["sender" if operation == "send" else "name"])
+                if restored:
+                    result["hook_index_restored"] = restored
+            except (OSError, sqlite3.Error, ValueError, TypeError, ImportError):
+                result["hook_index_note"] = "Could not restore hook registration. Rejoin with the same session IDs."
         if operation == "send":
             target = db.execute("SELECT provider,session FROM peers WHERE name=?", (args["recipient"],)).fetchone()
     finally:
