@@ -12,6 +12,10 @@ Since 4.0 you do not choose how a message travels. `duet_send` picks the route f
 
 For a working Codex conversation the bridge first tries the app server's own `turn/steer`; if that is not reachable it uses the hook described below; only an idle thread is queued. `peer_now` in the result of `duet_send` and `now` in `duet_status` say which state applied: `busy`, `busy_stale` (its last sign of work is over 15 minutes old, so check for a long-running tool; it still gets in-turn delivery and no extra queue entry), `idle`, `closed`, or `unknown` (its hook has not run).
 
+When Claude's last busy signal is more than 45 seconds old, the bridge checks that exact UUID in the local session inventory before sending. Only a confirmed idle or closed state clears the busy signal. A newer hook takes priority. On Windows and Linux, a signal from before the most recent boot is also treated as closed. The Claude courier is restricted to ListAgents and SendMessage. It uses a supported ordinary permission mode and never inherits bypass permissions. Inbound policy may still require user approval.
+
+If a user interrupted a Codex turn and the app did not report a stop, a stale busy signal can last until the next prompt or session restart. Check unread mail or reopen the original conversation. A long tool call alone never triggers another queue entry.
+
 None of these statuses means the peer acted. The proof is its reply or acknowledgment; `duet_inbox.awaiting_peer` shows `read_by_peer` as an early sign.
 
 ## Which messages are delivered at once

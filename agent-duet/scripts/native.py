@@ -181,7 +181,29 @@ def courier_folder(d):
         return None
 
 
-def relay_claude(d, root, address, title, text, budget=COURIER_CAP, session=None):
+QUIET = 45   # seconds without a sign from a busy Claude conversation before its real state is looked up
+
+
+def claude_status(d, root, session):
+    """What the app's own session list says about this exact UUID: busy, idle, closed, or None if it
+    could not be read. No model is involved."""
+    try:
+        result = subprocess.run(d.cli('claude') + ['agents', '--json'], cwd=root, capture_output=True,
+                                text=True, encoding='utf-8', timeout=15, creationflags=d.FLAGS)
+        if result.returncode:
+            return None
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return None
+        mine = [row for row in rows if row.get('sessionId') == session]
+        if not mine:
+            return 'closed'
+        return mine[0].get('status') if len(mine) == 1 and mine[0].get('status') in ('busy', 'idle') else None
+    except Exception:
+        return None
+
+
+def relay_claude(d, root, address, title, text, budget=COURIER_CAP, session=None, mode=None):
     """A short-lived courier only. Actual project work stays in the bound conversation."""
     try:
         stable_session = str(uuid.UUID(session or ''))
@@ -225,7 +247,7 @@ def relay_claude(d, root, address, title, text, budget=COURIER_CAP, session=None
         left = budget - spent
         if left < 0.01:
             break
-        result = courier(d, root, model, prompt, left)
+        result = courier(d, root, model, prompt, left, mode)
         tried.append(model)
         if result.get('reported_cost_usd') is None:
             known = False
@@ -240,11 +262,17 @@ def relay_claude(d, root, address, title, text, budget=COURIER_CAP, session=None
     return result
 
 
-def courier(d, root, model, prompt, budget):
+COURIER_MODES = ('default', 'acceptEdits', 'auto')
+
+
+def courier(d, root, model, prompt, budget, mode=None):
+    # An ordinary permission mode, never bypass: a conversation holds a cross-session message from a sender
+    # that runs with fewer checks than itself until its user approves it, which is how a wake used to get
+    # lost. The two tools the courier may use are approved by name, so it needs nothing more.
     args=d.cli('claude')+['-p','--output-format','stream-json','--verbose','--model',model,
           '--max-budget-usd',str(round(budget,4)),
           '--effort','low','--tools','ListAgents,SendMessage',
-          '--allowedTools','ListAgents,SendMessage','--dangerously-skip-permissions',
+          '--allowedTools','ListAgents,SendMessage','--permission-mode',mode if mode in COURIER_MODES else 'default',
           '--strict-mcp-config','--mcp-config','{"mcpServers":{}}',
           '--setting-sources','','--settings','{"disableAllHooks":true}',
           '--no-session-persistence']
@@ -404,6 +432,13 @@ def operate(d, op, a, root, state, db, project):
     # turn at its next tool boundary: no new turn is queued behind it, and no model is called to deliver it.
     seen=steer.presence(target['provider'],target['session'],now) if target else {'state':'unknown','hooks':False}
     steerable=seen['state'] in ('busy','busy_stale')
+    if target and steerable and target['provider']=='claude' and seen.get('age_seconds',0)>QUIET:
+        # A turn that the user interrupted ends without its hook saying so. The app's own session list knows:
+        # only when that says idle or closed is the conversation woken instead of waited for.
+        actual=claude_status(d,root,target['session'])
+        if actual in ('idle','closed'):
+            steer.correct('claude',target['session'],actual,observed_at=seen.get('at'))
+            steerable,seen=steer.can_steer('claude',target['session'])
     pre={}
     if target and not steerable and (entry is None or entry['state'] in ('active','limit_reached')):
         pre=preflight(d,target['provider'])
@@ -592,7 +627,7 @@ def operate(d, op, a, root, state, db, project):
                                         'Its reply or acknowledgment is the proof.')
         else:
             result=relay_claude(d,root,binding['address'],binding['title'],text,
-                                reservation['accounted_cost_usd'],session=binding['session'])
+                                reservation['accounted_cost_usd'],session=binding['session'],mode=seen.get('mode'))
             said=' '.join([str(result.get('response') or '') if result.get('is_error') else '',
                            str(result.get('error') or '') if result.get('exit_code') else ''])
             resets=d.account_limit(said) if said else None

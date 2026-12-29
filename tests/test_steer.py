@@ -161,7 +161,9 @@ class DeliveryTests(Pair):
         self.assertEqual((sent['wake']['status'], sent['peer_now']), ('queued', 'idle'))
         self.assertTrue(any('--thread' in call.args[0] for call in run.call_args_list))
 
-    def test_long_calls_and_retries_never_queue_in_either_direction(self):
+    @patch.object(steer, "boot_time", return_value=None)
+    @patch.object(native, "claude_status", return_value="busy")
+    def test_long_calls_and_retries_never_queue_in_either_direction(self, inventory, boot):
         for sender, receiver in (("a", "c"), ("c", "a")):
             self.hook(receiver, "UserPromptSubmit", prompt="work")
             later = time.time() + 3600
@@ -246,6 +248,82 @@ class DeliveryTests(Pair):
         self.assertEqual(sent['wake']['status'], 'mailbox_only')
         forced = self.call('send', sender='a', recipient='helper', body='y', kind='task', wake=True)
         self.assertEqual(forced['wake']['status'], 'not_sent')               # asked for explicitly: say why it did not happen
+
+
+class StuckBusyTests(Pair):
+    """A busy sign must never trap mail: a restart, or a turn the user interrupted, leaves no Stop behind."""
+    def inventory(self, status):
+        rows = [] if status == 'closed' else [dict(sessionId=self.ids['a'], cwd=str(self.root), name='p', status=status)]
+        return type('R', (), dict(returncode=0, stdout=json.dumps(rows), stderr=''))()
+
+    def test_a_sign_from_before_the_last_restart_means_closed(self):
+        self.hook('c', 'UserPromptSubmit', prompt='work')
+        self.assertEqual(steer.presence('codex', self.ids['c'])['state'], 'busy')
+        with patch.object(steer, 'boot_time', return_value=time.time() + 60):   # the computer restarted afterwards
+            self.assertEqual(steer.presence('codex', self.ids['c'])['state'], 'closed')
+        with patch.object(steer, 'boot_time', return_value=None):               # where it cannot be read, nothing changes
+            self.assertEqual(steer.presence('codex', self.ids['c'])['state'], 'busy')
+        self.assertIsInstance(steer.boot_time(), (float, type(None)))
+
+    @patch.object(steer, "boot_time", return_value=None)
+    def test_an_interrupted_claude_turn_is_found_idle_and_woken(self, boot):
+        self.hook('a', 'UserPromptSubmit', prompt='work', permission_mode='auto')
+        quiet = time.time() + native.QUIET + 30
+        sent = {'status': 'attempted', 'reported_cost_usd': 0.001}
+        with patch.object(duet, 'cli', return_value=['claude']), patch.object(native.time, 'time', return_value=quiet), \
+             patch.object(native.subprocess, 'run', return_value=self.inventory('idle')), \
+             patch.object(native, 'relay_claude', return_value=sent) as relay:
+            m = self.call('send', sender='c', recipient='a', body='x', wake=False)['message_id']
+            self.assertEqual(self.call('native_wake', name='c', message_id=m)['status'], 'attempted')
+        self.assertEqual(relay.call_args.kwargs['mode'], 'auto')               # woken in its own permission mode
+        self.assertEqual(steer.presence('claude', self.ids['a'])['state'], 'idle')   # and the record is put right
+
+    @patch.object(steer, "boot_time", return_value=None)
+    def test_a_claude_turn_that_is_really_still_running_is_not_woken(self, boot):
+        self.hook('a', 'UserPromptSubmit', prompt='work')
+        quiet = time.time() + 3600                                              # a one-hour tool call
+        for answer in (self.inventory('busy'), type('R', (), dict(returncode=1, stdout='', stderr='boom'))()):
+            with patch.object(duet, 'cli', return_value=['claude']), patch.object(native.time, 'time', return_value=quiet), \
+                 patch.object(native.subprocess, 'run', return_value=answer), patch.object(native, 'relay_claude') as relay:
+                m = self.call('send', sender='c', recipient='a', body='x', wake=False)['message_id']
+                self.assertEqual(self.call('native_wake', name='c', message_id=m)['status'], 'steering')
+                relay.assert_not_called()                                       # unsure means wait, never a guess
+
+    def test_inventory_read_does_not_erase_a_new_turn(self):
+        self.hook("a", "UserPromptSubmit", prompt="first")
+        old = steer.presence("claude", self.ids["a"])["at"]
+        steer.run_hook("claude", dict(session_id=self.ids["a"], hook_event_name="UserPromptSubmit",
+                                     prompt="second"), now=old+1)
+        self.assertFalse(steer.correct("claude", self.ids["a"], "idle", observed_at=old))
+        self.assertEqual(steer.presence("claude", self.ids["a"])["state"], "busy")
+
+    def test_a_fresh_busy_sign_costs_no_lookup(self):
+        self.hook('a', 'UserPromptSubmit', prompt='work')
+        with patch.object(native.subprocess, 'run') as run:
+            self.assertEqual(self.call('send', sender='c', recipient='a', body='x', kind='task')['wake']['status'], 'steering')
+            run.assert_not_called()
+
+    def test_the_courier_never_runs_with_fewer_checks_than_the_conversation_it_wakes(self):
+        seen = []
+
+        def run(args, **kw):
+            seen.append(args)
+            return type('R', (), dict(returncode=0, stdout=json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}), stderr=''))()
+        with patch.object(duet, 'cli', return_value=['claude']), patch.object(native.subprocess, 'run', side_effect=run):
+            for given, used in ((None, 'default'), ('auto', 'auto'), ('acceptEdits', 'acceptEdits'), ('bypassPermissions', 'default'), ('plan', 'default'), ('nonsense', 'default')):
+                native.courier(duet, self.root, 'haiku', 'prompt', 0.3, given)
+                args = seen[-1]
+                self.assertEqual(args[args.index('--permission-mode') + 1], used)
+                self.assertNotIn('--dangerously-skip-permissions', args)
+                self.assertEqual(args[args.index('--allowedTools') + 1], 'ListAgents,SendMessage')
+
+    def test_the_hook_remembers_the_permission_mode(self):
+        self.hook('a', 'UserPromptSubmit', prompt='work', permission_mode='auto')
+        self.assertEqual(steer.presence('claude', self.ids['a'])['mode'], 'auto')
+        self.hook('a', 'Stop')                                                  # an event that does not carry it keeps the last one
+        self.assertEqual(steer.presence('claude', self.ids['a'])['mode'], 'auto')
+        self.hook('a', 'UserPromptSubmit', prompt='work', permission_mode='<script>')
+        self.assertEqual(steer.presence('claude', self.ids['a'])['mode'], 'auto')
 
 
 class ForgivingTests(Pair):

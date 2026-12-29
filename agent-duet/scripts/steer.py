@@ -114,6 +114,43 @@ def mark(provider, session):
         return False
 
 
+MODES = ("default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions")
+
+
+def boot_time():
+    """When this computer started, where that can be read cheaply; None otherwise. A busy sign from before
+    then was written by a process that no longer exists."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            ticks = ctypes.windll.kernel32.GetTickCount64
+            ticks.restype = ctypes.c_ulonglong
+            return time.time() - ticks() / 1000.0
+        if sys.platform.startswith("linux"):
+            with open("/proc/uptime", encoding="ascii") as handle:
+                return time.time() - float(handle.read().split()[0])
+    except Exception:
+        pass
+    return None
+
+
+def correct(provider, session, state, now=None, observed_at=None):
+    """The bridge learned from the app's own session list that this conversation is idle or closed although
+    its last hook said busy (a turn that was interrupted ends without a Stop). Record what is true."""
+    if not stable(session) or state not in ("idle", "closed"):
+        return False
+    path = _path("presence", provider, session)
+    data = _read(path) or {"provider": provider, "session": session.lower()}
+    if observed_at is not None and data.get("at") != observed_at:
+        return False  # a more recent hook superseded the CLI snapshot
+    data.update(event="SessionEnd" if state == "closed" else "Corrected", busy=False, at=now or time.time())
+    try:
+        _write(path, data)
+        return True
+    except OSError:
+        return False
+
+
 def presence(provider, session, now=None):
     """What the conversation's own hook last reported. state: busy | busy_stale | idle | closed | unknown.
     unknown means its hook has never run (not installed, or not trusted yet), so nothing can be steered."""
@@ -124,14 +161,18 @@ def presence(provider, session, now=None):
         return {"state": "unknown", "hooks": False}
     now = now or time.time()
     age = max(0, now - float(data["at"]))
+    started = boot_time() if data.get("busy") else None
     if data.get("event") == "SessionEnd":
         state = "closed"
+    elif started is not None and float(data["at"]) < started - 5:
+        state = "closed"   # the computer restarted since: whatever was running then is gone
     elif data.get("busy"):
         state = "busy" if age < FRESH else "busy_stale"
     else:
         state = "idle"
-    return {"state": state, "hooks": True, "age_seconds": round(age), "event": data.get("event"),
-            "cwd": data.get("cwd"), "turn_id": data.get("turn_id")}
+    return {"state": state, "hooks": True, "at": data["at"], "age_seconds": round(age), "event": data.get("event"),
+            "cwd": data.get("cwd"), "turn_id": data.get("turn_id"),
+            "mode": data.get("mode") if data.get("mode") in MODES else None}
 
 
 def can_steer(provider, session, now=None):
@@ -530,7 +571,9 @@ def run_hook(provider, data, now=None):
         try:
             _write(path, {"provider": provider, "session": session, "event": event, "busy": is_busy, "at": now,
                           "cwd": data.get("cwd") if isinstance(data.get("cwd"), str) else None,
-                          "turn_id": data.get("turn_id") if isinstance(data.get("turn_id"), str) else None, "hook": HOOK_VERSION})
+                          "turn_id": data.get("turn_id") if isinstance(data.get("turn_id"), str) else None, "hook": HOOK_VERSION,
+                          # the courier that wakes this conversation later runs in the same mode, so its message is not held
+                          "mode": data.get("permission_mode") if data.get("permission_mode") in MODES else (_read(path) or {}).get("mode")})
         except OSError:
             pass
     if write:
