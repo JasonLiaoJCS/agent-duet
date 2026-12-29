@@ -25,7 +25,7 @@ import time
 HOOK_VERSION = 1
 EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd")
 MARK = "agent-duet/scripts/steer.py"          # how our own hook entries are recognised
-FRESH = 15 * 60                               # a busy sign older than this is no longer trusted on its own
+FRESH = 15 * 60                               # diagnose long calls without queuing a second turn
 BEAT = 20                                     # seconds between presence writes while tools keep running
 MAX_INJECT = 5
 KEYWORDS = re.compile(r"agent[- ]?duet|duet_|\u958b\u914d|\u914d\u5c0d|\u914d\u5bf9|\u5f00\u914d", re.I)
@@ -345,22 +345,21 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
             attempts = _has(db, "native_attempts")
             waiting = {r[0] for r in db.execute("SELECT message_id FROM native_attempts WHERE state='steering'")} if attempts else set()
             last = int(told.get(key) or 0)
-            rows = db.execute("SELECT id,sender,kind FROM messages WHERE recipient IN (%s) AND ack IS NULL AND seen IS NULL "
-                              "ORDER BY CASE kind WHEN 'cancel' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, id LIMIT 60" % marks, names).fetchall()
-            if in_turn and attempts and provider == "codex" and rows:
-                # Another message may have raised the signal while a direct steer was
-                # in flight. Keep an uncertain receipt for the next inbox/restart.
-                excluded = {r[0] for r in db.execute(
-                    "SELECT message_id FROM native_attempts WHERE state IN ('steered','sending','unknown') "
-                    "AND message_id IN (%s)" % ",".join("?" * len(rows)), [r["id"] for r in rows])}
-                rows = [r for r in rows if r["id"] not in excluded]
-            if urgent_only:
+            # Filter before applying a limit. Old unread mail, or a long run
+            # of cancelled tasks, cannot hide a new urgent handoff.
+            pending = "id IN (SELECT message_id FROM native_attempts WHERE state='steering')" if attempts else "0"
+            fresh = "kind='cancel' AND id>?" if urgent_only else "id>?"
+            eligible = f"(({fresh}) OR {pending})"
+            if (in_turn or urgent_only) and attempts and provider == "codex":
+                eligible += " AND id NOT IN (SELECT message_id FROM native_attempts WHERE state IN ('steered','sending','unknown'))"
+            rows = db.execute(f"SELECT id,sender,kind FROM messages WHERE recipient IN ({marks}) "
+                              f"AND ack IS NULL AND seen IS NULL AND {eligible} "
+                              "ORDER BY CASE kind WHEN 'cancel' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, id LIMIT ?",
+                              (*names, last, MAX_INJECT+1)).fetchall()
+            if urgent_only or in_turn:
                 run = db.execute("SELECT state FROM native_run").fetchone() if _has(db, "native_run") else None
                 if run is not None and run["state"] != "active":
                     continue  # paused or finished: nothing may keep a turn going
-                rows = [r for r in rows if r["id"] in waiting or (r["kind"] == "cancel" and r["id"] > last)]
-            else:
-                rows = [r for r in rows if r["id"] > last or r["id"] in waiting]
             if not rows:
                 continue
             take = rows[:MAX_INJECT]
@@ -372,14 +371,16 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
                                % ",".join("?" * len(delivered)),
                                (now, json.dumps({"status": "steered", "delivery": "announced inside the running turn",
                                                  "processed_by_recipient": False}), *delivered))
-            if not urgent_only or len(rows) <= MAX_INJECT:
-                told[key] = max(last, max(ids))
-                changed = True
+            told[key] = max(last, max(ids))
+            changed = True
+            if len(rows) > MAX_INJECT:
+                mark(provider, session)
             out.append({"root": root, "project_id": info["id"], "me": names[0], "more": len(rows) > MAX_INJECT,
                         "rows": [{"id": r["id"], "kind": r["kind"] if r["kind"] in KINDS else "message",
                                   "sender": r["sender"] if NAME.match(r["sender"] or "") else "peer"} for r in take]})
         except sqlite3.Error:
-            continue  # a busy mailbox is simply looked at again at the next boundary
+            mark(provider, session)  # restore the signal consumed before opening the busy mailbox
+            continue
         finally:
             if db is not None:
                 db.close()
@@ -521,7 +522,8 @@ def run_hook(provider, data, now=None):
     write = True
     if event == "PostToolUse":
         try:
-            write = now - os.path.getmtime(path) > BEAT
+            # A resumed tool can finish just after an idle event.
+            write = now - os.path.getmtime(path) > BEAT or not (_read(path) or {}).get("busy")
         except OSError:
             write = True
     def beat(is_busy):

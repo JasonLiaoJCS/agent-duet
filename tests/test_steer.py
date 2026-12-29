@@ -161,14 +161,47 @@ class DeliveryTests(Pair):
         self.assertEqual((sent['wake']['status'], sent['peer_now']), ('queued', 'idle'))
         self.assertTrue(any('--thread' in call.args[0] for call in run.call_args_list))
 
-    def test_an_old_busy_sign_gets_both_routes(self):
-        self.hook('c', 'UserPromptSubmit', prompt='work')
-        later = time.time() + steer.FRESH + 60
-        with patch.object(duet, 'cli', return_value=['codex']), self.transport() as run, patch.object(native.time, 'time', return_value=later):
-            m = self.call('send', sender='a', recipient='c', body='x', wake=False)['message_id']
-            self.assertEqual(self.call('native_wake', name='a', message_id=m)['status'], 'queued')
-        self.assertTrue(any('--thread' in call.args[0] for call in run.call_args_list))
-        self.assertTrue(os.path.exists(steer._path('signal', 'codex', self.ids['c'], '')))   # and the hook is told as well
+    def test_long_calls_and_retries_never_queue_in_either_direction(self):
+        for sender, receiver in (("a", "c"), ("c", "a")):
+            self.hook(receiver, "UserPromptSubmit", prompt="work")
+            later = time.time() + 3600
+            with self.transport() as run, patch.object(native.time, "time", return_value=later):
+                sent = self.call("send", sender=sender, recipient=receiver, body="x", kind="task")
+                self.assertEqual(sent["wake"]["status"], "steering")
+                self.assertEqual(sent["peer_now"], "busy_stale")
+            with self.transport() as run_again, patch.object(native.time, "time", return_value=later+3600):
+                self.assertTrue(self.call("native_wake", name=sender, message_id=sent["message_id"])["duplicate"])
+            run.assert_not_called()
+            run_again.assert_not_called()
+            self.assertIn("duet_inbox", str(self.hook(receiver, "PostToolUse")))
+            self.assertIsNone(self.hook(receiver, "PostToolUse"))
+
+    def test_busy_during_preflight_switches_from_queue_to_steer(self):
+        self.hook("c", "Stop")
+        def wake_up(*args):
+            self.hook("c", "PostToolUse")
+            return {"transport": ["codex"]}
+        with patch.object(native, "preflight", side_effect=wake_up), self.transport() as run:
+            sent = self.call("send", sender="a", recipient="c", body="x", kind="task")
+            self.assertEqual(sent["wake"]["status"], "steering")
+            run.assert_not_called()
+
+    def test_burst_is_drained_without_repeating_the_first_page(self):
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        for i in range(steer.MAX_INJECT + 1):
+            last = self.call("send", sender="a", recipient="c", body=str(i), kind="cancel", wake=False)["message_id"]
+        first = self.hook("c", "Stop")
+        self.assertIn("and more", first["reason"])
+        second = self.hook("c", "Stop")
+        self.assertIn("#%s " % last, second["reason"])
+        self.assertNotIn("#1 ", second["reason"])
+        self.assertIsNone(self.hook("c", "Stop"))
+
+    def test_paused_run_cannot_interrupt_work(self):
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        self.call("send", sender="a", recipient="c", body="x", kind="task")
+        self.call("finish", name="a", pause_only=True)
+        self.assertIsNone(self.hook("c", "PostToolUse"))
 
     def test_steering_is_free_and_never_hits_the_wake_limit(self):
         self.call('native_start', name='a', peer='c', max_wakes=2, max_hours=1)

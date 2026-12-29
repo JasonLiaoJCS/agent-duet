@@ -405,8 +405,10 @@ def operate(d, op, a, root, state, db, project):
     seen=steer.presence(target['provider'],target['session'],now) if target else {'state':'unknown','hooks':False}
     steerable=seen['state'] in ('busy','busy_stale')
     pre={}
-    if target and seen['state']!='busy' and (entry is None or entry['state'] in ('active','limit_reached')):
-        pre=preflight(d,target['provider'])   # a real transport call is coming: check the CLI before taking the lock
+    if target and not steerable and (entry is None or entry['state'] in ('active','limit_reached')):
+        pre=preflight(d,target['provider'])
+        # The app can begin working during a slow CLI/login check.
+        steerable,seen=steer.can_steer(target['provider'],target['session'])
     # Everything that decides whether a paid transport call happens is checked inside one write
     # transaction, and every check that can refuse comes before the first write.
     db.execute('BEGIN IMMEDIATE')
@@ -433,9 +435,11 @@ def operate(d, op, a, root, state, db, project):
             db.commit()
             return {'status':'steered','duplicate':True,'sent':True,'processed_by_recipient':False,'peer_state':seen['state'],
                     'delivery':'The peer was handed this message inside its running turn. Its reply or acknowledgment is the proof it acted.'}
-        if seen['state']=='busy' and now-previous['updated']<STEER_WAIT:
+        if steerable:
+            # A long tool call has no heartbeat. Keep its notification in this turn.
+            steer.mark(target['provider'],target['session'])
             db.commit()
-            return {'status':'steering','duplicate':True,'sent':False,'processed_by_recipient':False,'peer_state':'busy',
+            return {'status':'steering','duplicate':True,'sent':False,'processed_by_recipient':False,'peer_state':seen['state'],
                     'delivery':'Still waiting for the next tool boundary of the peer\'s running turn (or its end). Nothing to do.'}
         previous=None   # the turn ended, or its hook is not running: deliver it the ordinary way now
     if previous and previous['state']=='not_sent' and previous['run_id']==(run['id'] if run else None):
@@ -515,12 +519,12 @@ def operate(d, op, a, root, state, db, project):
                     'note':'Courier estimate threshold for this window reached; the message stays in the mailbox.'}
         else:
             reservation={'accounted_cost_usd':min(COURIER_CAP,remaining)}
-    if not refused and seen['state']!='busy':
+    if not refused and not steerable:
         refused=pre.get('refused')   # CLI missing, signed out or out of quota: found before the lock was taken
     # On Codex prefer the exact turn to waiting for the next tool boundary. This
     # route never starts a new turn or needs queue preflight, even at the cap.
-    direct_only = binding['provider']=='codex' and seen['state']=='busy'
-    if not direct_only and (seen['state']=='busy' or (steerable and refused)):
+    direct_only = binding['provider']=='codex' and steerable
+    if steerable and not direct_only:
         # The peer is in the middle of a turn: hand the message to that turn. Free, immediate, and it cannot pile up.
         db.execute('INSERT OR REPLACE INTO native_attempts VALUES(?,?,?,?,?)',(run['id'],msg['id'],'steering',now,
                    json.dumps({'status':'steering','peer_state':seen['state'],'carried_cost_usd':carried} if carried else {'status':'steering','peer_state':seen['state']})))
@@ -529,8 +533,7 @@ def operate(d, op, a, root, state, db, project):
         return {'status':'steering','sent':True,'processed_by_recipient':False,'peer_state':seen['state'],
                 'delivery':'The peer is working right now, so this message goes into its running turn at the next tool call, '
                            'or at the latest when that turn is about to end. No extra turn was queued. '
-                           'Its reply or acknowledgment is the proof it acted; duet_inbox awaiting_peer shows read_by_peer.',
-                **({'also':refused} if refused and seen['state']!='busy' else {})}
+                           'Its reply or acknowledgment is the proof it acted; duet_inbox awaiting_peer shows read_by_peer.'}
     if refused and not direct_only:
         db.commit()
         if refused.get('needs_user'):
@@ -608,10 +611,6 @@ def operate(d, op, a, root, state, db, project):
     result['peer_state']=seen['state']
     if result['status']=='not_sent' and result.get('reason') in ('identity_unverified','title_not_unique'):
         result['user_notified']=tell_user_unreachable(d,project,binding['provider'],str(result.get('response') or '')[:160])
-    if steerable and not direct_only and result['status'] in ('queued','attempted','unknown','failed','not_sent'):
-        # Its last sign of work is old: it may still be inside a long tool call. Raise the signal as well, so
-        # whichever comes first delivers it; the hook hands a message over only once.
-        steer.mark(binding['provider'],binding['session'])
     db.execute('UPDATE native_attempts SET state=?,updated=?,result=? WHERE run_id=? AND message_id=?',
                (result['status'],time.time(),json.dumps(result,ensure_ascii=False),run['id'],msg['id']))
     if direct_only and result['status']=='steering':
@@ -620,7 +619,6 @@ def operate(d, op, a, root, state, db, project):
     return compact_result(result)
 
 
-STEER_WAIT = 20 * 60     # how long a message may wait for a tool boundary before a wake is sent the ordinary way
 _PROBED = {}
 
 

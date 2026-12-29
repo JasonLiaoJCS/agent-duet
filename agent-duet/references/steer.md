@@ -10,7 +10,7 @@ Since 4.0 you do not choose how a message travels. `duet_send` picks the route f
 | idle, conversation open | the conversation is woken and starts a turn | Codex `queued`, Claude `attempted` | one full turn on the model the user chose there; for Claude also a small courier call |
 | closed, signed out or over a limit | nothing can be delivered; the message stays in the mailbox | `not_sent` with a `fix` | none |
 
-For a working Codex conversation the bridge first tries the app server's own `turn/steer`; if that is not reachable it uses the hook described below; only an idle thread is queued. `peer_now` in the result of `duet_send` and `now` in `duet_status` say which state applied: `busy`, `busy_stale` (its last sign of work is over 15 minutes old, so both routes are used), `idle`, `closed`, or `unknown` (its hook has not run).
+For a working Codex conversation the bridge first tries the app server's own `turn/steer`; if that is not reachable it uses the hook described below; only an idle thread is queued. `peer_now` in the result of `duet_send` and `now` in `duet_status` say which state applied: `busy`, `busy_stale` (its last sign of work is over 15 minutes old, so check for a long-running tool; it still gets in-turn delivery and no extra queue entry), `idle`, `closed`, or `unknown` (its hook has not run).
 
 None of these statuses means the peer acted. The proof is its reply or acknowledgment; `duet_inbox.awaiting_peer` shows `read_by_peer` as an early sign.
 
