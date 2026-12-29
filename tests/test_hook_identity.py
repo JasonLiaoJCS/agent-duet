@@ -11,6 +11,20 @@ from test_steer import steer
 
 
 class Recovery(fixtures.Pair):
+    def test_busy_codex_prefers_native_steer_to_waiting_for_a_tool(self):
+        from unittest.mock import patch
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        for status in ("steered", "unknown"):
+            with patch.object(fixtures.native, "codex_steer", return_value={"status": status}) as rpc, self.transport() as cli:
+                sent = self.call("send", sender="a", recipient="c", kind="task", body=status)
+                self.assertEqual(sent["wake"]["status"], status)
+                rpc.assert_called_once()
+                cli.assert_not_called()
+                self.assertIsNone(self.hook("c", "PostToolUse"))
+                steer.mark("codex", self.ids["c"])
+                self.assertIsNone(self.hook("c", "PostToolUse"))
+                self.call("ack", name="c", ids=[sent["message_id"]])
+
     def test_last_active_is_not_the_bound_peer(self):
         self.call("native_start", name="a", peer="c")
         self.call("join", name="other", provider="claude", session=str(uuid.uuid4()),

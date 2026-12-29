@@ -514,7 +514,10 @@ def operate(d, op, a, root, state, db, project):
             reservation={'accounted_cost_usd':min(COURIER_CAP,remaining)}
     if not refused and seen['state']!='busy':
         refused=pre.get('refused')   # CLI missing, signed out or out of quota: found before the lock was taken
-    if seen['state']=='busy' or (steerable and refused):
+    # On Codex prefer the exact turn to waiting for the next tool boundary. This
+    # route never starts a new turn or needs queue preflight, even at the cap.
+    direct_only = binding['provider']=='codex' and seen['state']=='busy'
+    if not direct_only and (seen['state']=='busy' or (steerable and refused)):
         # The peer is in the middle of a turn: hand the message to that turn. Free, immediate, and it cannot pile up.
         db.execute('INSERT OR REPLACE INTO native_attempts VALUES(?,?,?,?,?)',(run['id'],msg['id'],'steering',now,
                    json.dumps({'status':'steering','peer_state':seen['state'],'carried_cost_usd':carried} if carried else {'status':'steering','peer_state':seen['state']})))
@@ -525,18 +528,18 @@ def operate(d, op, a, root, state, db, project):
                            'or at the latest when that turn is about to end. No extra turn was queued. '
                            'Its reply or acknowledgment is the proof it acted; duet_inbox awaiting_peer shows read_by_peer.',
                 **({'also':refused} if refused and seen['state']!='busy' else {})}
-    if refused:
+    if refused and not direct_only:
         db.commit()
         if refused.get('needs_user'):
             helped=d.prompt_login(binding['provider'])
             refused=dict(refused,user_was_prompted=helped.get('prompted',False),
                          fix=(helped.get('tell_the_user') or 'Tell the user this one step.')+' The message is safe in the mailbox and this wake can be repeated afterwards.')
         return refused
-    if 'transport' not in pre:
+    if not direct_only and 'transport' not in pre:
         # The pairing became active between the first look and the lock: nothing was checked, so nothing is sent.
         db.commit()
         return {'status':'not_sent','sent':False,'processed_by_recipient':False,'error':'the pairing changed while this wake was being prepared; repeat it'}
-    transport,resume=pre['transport'],pre.get('resume',[])
+    transport,resume=pre.get('transport'),pre.get('resume',[])
     if carried:
         reservation['carried_cost_usd']=carried
     db.execute('INSERT OR REPLACE INTO native_attempts VALUES(?,?,?,?,?)',(run['id'],msg['id'],'sending',now,json.dumps(reservation)))
@@ -565,6 +568,9 @@ def operate(d, op, a, root, state, db, project):
                 # Read, acknowledged or stopped while the steer route was being tried: nothing is queued after that.
                 result={'status':'not_sent','sent':False,'processed_by_recipient':False,
                         'error':'the message was read or the collaboration stopped before this wake went out'}
+            if result is None and direct_only:
+                result={'status':'steering','sent':True,'processed_by_recipient':False,
+                        'delivery':'Waiting for the next tool call or end of this turn. No extra turn was queued.'}
             if result is None:
                 r=subprocess.run(transport+['queue']+resume+['--thread',binding['session'],'--message',text],
                                  cwd=root,capture_output=True,text=True,encoding='utf-8',timeout=30,creationflags=d.FLAGS)
@@ -599,12 +605,15 @@ def operate(d, op, a, root, state, db, project):
     result['peer_state']=seen['state']
     if result['status']=='not_sent' and result.get('reason') in ('identity_unverified','title_not_unique'):
         result['user_notified']=tell_user_unreachable(d,project,binding['provider'],str(result.get('response') or '')[:160])
-    if steerable and result['status'] in ('queued','attempted','unknown','failed','not_sent'):
+    if steerable and not direct_only and result['status'] in ('queued','attempted','unknown','failed','not_sent'):
         # Its last sign of work is old: it may still be inside a long tool call. Raise the signal as well, so
         # whichever comes first delivers it; the hook hands a message over only once.
         steer.mark(binding['provider'],binding['session'])
     db.execute('UPDATE native_attempts SET state=?,updated=?,result=? WHERE run_id=? AND message_id=?',
                (result['status'],time.time(),json.dumps(result,ensure_ascii=False),run['id'],msg['id']))
+    if direct_only and result['status']=='steering':
+        db.commit()  # publish the waiting row before the hook can consume its signal
+        steer.mark(binding['provider'],binding['session'])
     return compact_result(result)
 
 

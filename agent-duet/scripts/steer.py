@@ -321,7 +321,7 @@ def _told(provider, session):
     return _read(_path("told", provider, session)) or {}
 
 
-def collect(provider, session, projects, urgent_only, now):
+def collect(provider, session, projects, urgent_only, now, in_turn=False):
     """Mail this conversation has not been pointed at yet. Each message is announced once: the highest
     announced number per project is remembered, and a wake that was waiting for a tool boundary is
     marked as delivered. urgent_only: just the messages whose sender asked for a wake (or a
@@ -347,6 +347,13 @@ def collect(provider, session, projects, urgent_only, now):
             last = int(told.get(key) or 0)
             rows = db.execute("SELECT id,sender,kind FROM messages WHERE recipient IN (%s) AND ack IS NULL AND seen IS NULL "
                               "ORDER BY CASE kind WHEN 'cancel' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, id LIMIT 60" % marks, names).fetchall()
+            if in_turn and attempts and provider == "codex" and rows:
+                # Another message may have raised the signal while a direct steer was
+                # in flight. Keep an uncertain receipt for the next inbox/restart.
+                excluded = {r[0] for r in db.execute(
+                    "SELECT message_id FROM native_attempts WHERE state IN ('steered','sending','unknown') "
+                    "AND message_id IN (%s)" % ",".join("?" * len(rows)), [r["id"] for r in rows])}
+                rows = [r for r in rows if r["id"] not in excluded]
             if urgent_only:
                 run = db.execute("SELECT state FROM native_run").fetchone() if _has(db, "native_run") else None
                 if run is not None and run["state"] != "active":
@@ -537,7 +544,7 @@ def run_hook(provider, data, now=None):
             os.remove(signal)  # before reading: mail that lands during the read raises it again
         except OSError:
             pass
-        mail = collect(provider, session, projects, False, now)
+        mail = collect(provider, session, projects, False, now, in_turn=True)
         if not mail:
             return None
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": render(
