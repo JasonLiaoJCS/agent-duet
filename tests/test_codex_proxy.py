@@ -37,6 +37,10 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(calls[3]["params"], dict(threadId=self.thread, expectedTurnId=self.turn,
                                                  input=[{"type": "text", "text": "notice only"}]))
 
+    def test_persisted_interrupted_header_does_not_override_live_confirmation(self):
+        status, _ = self.exchange({"result": {"turnId": self.turn}}, status="interrupted")
+        self.assertEqual(status, "steered")
+
     def test_no_turn_or_stopped(self):
         for kwargs, expected in [({"status": "completed"}, "unavailable"), ({"allowed": False}, "not_sent")]:
             status, calls = self.exchange({}, **kwargs)

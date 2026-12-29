@@ -31,12 +31,19 @@ def _exchange(proc, thread, text, pending, allowed):
     if "result" not in hello:
         return _result("unavailable", reason="unsupported_proxy")
     write({"method": "initialized"})
+    return _steer_loaded(call, thread, text, pending, allowed)
+
+
+def _steer_loaded(call, thread, text, pending, allowed):
     # A single header avoids fetching hundreds of MB of past messages. No
     # thread/resume or turn/start: an unrelated daemon must never take ownership.
     page = call(2, "thread/turns/list", dict(threadId=thread, limit=1,
                                             itemsView="notLoaded", sortDirection="desc"))
     rows = page.get("result", {}).get("data", [])
-    if len(rows) != 1 or rows[0].get("status") != "inProgress":
+    # Codex 0.180 can report the newest header as "interrupted" while the
+    # live server still accepts steering for that exact id. The server checks
+    # expectedTurnId atomically, even when a new turn has just taken over.
+    if len(rows) != 1 or rows[0].get("status") not in ("inProgress", "interrupted"):
         return _result("unavailable", reason="no_active_turn")
     turn = rows[0].get("id")
     if not isinstance(turn, str) or not turn:
@@ -51,7 +58,7 @@ def _exchange(proc, thread, text, pending, allowed):
     error = reply.get("error", {})
     if error.get("code") in (-32601, -32602) or any(
             phrase in str(error.get("message", "")).lower()
-            for phrase in ("no active turn", "not loaded", "turn id mismatch", "not running")):
+            for phrase in ("no active turn", "not loaded", "turn id mismatch", "not running", "not found", "expected active turn")):
         return _result("unavailable", reason="steer_rejected")
     return _result("unknown", reason="unconfirmed_steer")
 
