@@ -61,8 +61,9 @@ Only one check-in per side stays open. If a side did not pick the previous one u
 ## Lifecycle
 
 - A scheduled wake uses the same transport and the same wake limit as any other wake, and appears in `duet_native_status`.
+- A confirmed `not_sent` can bring the next scheduled check forward once (10 minutes or the strict minimum, whichever is longer). This consumes an ordinary check, honors the deadline and never retries an uncertain send. If the previous notice has since been read or closed, the extra check is skipped.
 - If the side cannot be woken (conversation closed, CLI signed out), the check-in stays in its mailbox, the reason goes into the schedule history, and the schedule goes on. A signed-out CLI also triggers the sign-in notification.
 - The timer is restarted by the next `duet_inbox`, `duet_send`, `duet_status`, `duet_checkpoint` or `duet_schedule_status` call if it died while the schedule is active. After a reboot that happens as soon as either conversation is used again.
-- It ends when `hours` have passed, when `max_checks` real check-ins were done, with `duet_schedule mode=off`, or with `duet_finish`. At its natural end it leaves the side that set it a note.
+- It ends when `hours` have passed, when `max_checks` real check-ins were done, with `duet_schedule mode=off`, or with `duet_finish`. At its natural end it leaves the side that set it a note and attempts a desktop notification. Never renew beyond the requested duration without user direction.
 - Setting a schedule on a collaboration that was paused or finished makes wakeups active again; that is what asking for a schedule means. It is refused while a background (autopilot) run owns the project.
 - `duet_schedule_status` shows the cycle, the next check, how many were skipped and the recent ones.
