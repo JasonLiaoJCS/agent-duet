@@ -1689,7 +1689,9 @@ GUIDE = [
     ("兩邊輸入同一組數字", "開配 0427", "duet_pair with the same code on both sides, then duet_inbox"),
     ("第一次在這個專案使用", "用 agent-duet 配對這個專案：<完整路徑>。目標：<要完成的事>",
      "duet_doctor fix=true, then duet_join with the session UUID; verify both directions once"),
-    ("想知道做到哪了", "目前進度", "duet_status (overview), duet_inbox; act on attention first"),
+    ("想知道做到哪了", "目前進度", "duet_status (overview, each peer's now: busy/idle/closed), duet_inbox; act on attention first"),
+    ("交給對方後想等它回覆", "等 Codex 回覆再繼續", "duet_wait (up to 540 s); never a polling loop"),
+    ("想確定對方真的收到", "他收到了嗎", "duet_inbox awaiting_peer (read_by_peer, wake state); duet_native_wake only to retry a not_sent"),
     ("想先停一下", "先暫停", "duet_finish pause_only=true (parks the wakeups and the schedule)"),
     ("隔天、重開機後，或暫停之後", "繼續", "duet_native_status check=true; duet_native_start if it was paused (also resumes the schedule); duet_inbox; latest checkpoint"),
     ("想換方向", "目標改成……", "agree with the peer, then duet_set_goal"),
@@ -1715,7 +1717,9 @@ def guide():
             "how_to_use": "Show this as a short table in the user's language. These are examples, not fixed commands: the user may say them any way they like.",
             "phrases": [{"when": when, "say": say, "agent_does": does} for when, say, does in GUIDE],
             "defaults": {"schedule": "none until asked", "background run": "none until asked", "model": "everyday tier at high effort",
-                         "consultant permissions": default_mode(), "auto update of outdated CLIs": auto_update_enabled()},
+                         "consultant permissions": default_mode(), "auto update of outdated CLIs": auto_update_enabled(),
+                         "auto update of Agent Duet itself": auto_upgrade_enabled(),
+                         "delivery": "automatic: into the peer's running turn, or a wake when it is idle; kind=message never starts a turn"},
             "docs": "https://github.com/%s#readme" % REPOSITORY}
 
 def latest_release():

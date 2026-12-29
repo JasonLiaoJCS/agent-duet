@@ -4,11 +4,11 @@ Read the part that matches. In every case: repair what you can, then tell the us
 
 ## After a reboot or an app restart
 
-Nothing has to be paired again. The project ID, the participant names, the mailbox and the pairing are on disk, and a Claude conversation that joined with its session UUID is found by that UUID at delivery time even though its `ListAgents` address changed. The only requirement is that both conversations are open again.
+Nothing has to be paired again. The project ID, the participant names, the mailbox and the pairing are on disk, and a Claude conversation that joined with its session UUID is found by that UUID at delivery time even though its `ListAgents` address changed. The only requirement is that both conversations are open again. When one opens, a notice restores its project ID, root, participant name, peer and open mail by itself (the same happens after a compaction), so there is nothing to look up.
 
-1. `duet_native_status check=true` reports, without any model usage, whether each UUID-bound Claude conversation is open right now and what to do if it is not (usually: open it). For Codex it reports `reachable: null`: a queued message is accepted either way and runs when the thread is open in the app, so only a reply proves delivery.
+1. `duet_native_status check=true` reports, without any model usage, whether each UUID-bound Claude conversation is open right now and what to do if it is not (usually: open it). Each side also shows `now` (`busy`, `idle`, `closed`), as that conversation's own hook last reported it. A Codex conversation whose hook has not run reports `reachable: null`: a queued message is accepted either way and runs when the thread is open in the app, so only a reply proves delivery.
 2. Read `duet_inbox` and continue from `duet_status.latest_checkpoint`. `awaiting_peer` shows your own handoffs still waiting; do not resend them.
-3. An active schedule restarts its timer by itself at the first bridge call.
+3. An active schedule restarts its timer by itself when either conversation opens, and at the first bridge call.
 
 A fresh participant name and a new nonce check are needed only when the session UUID itself changed (a different conversation), or when a Claude conversation was joined by address without a UUID and that address changed. Joining with the session UUID avoids both.
 
@@ -29,11 +29,13 @@ The bridge does not fail quietly. When a wake or a consultation is refused for t
 
 | Result | Meaning | What to do |
 |---|---|---|
-| `queued` / `attempted` | handed to the transport | wait for `read_by_peer` or a reply; this alone is not proof |
+| `steering` / `steered` | the peer is working: the message is announced inside its running turn (at the next tool call, at the latest when the turn is about to end) | nothing; free and not rate limited. If the app was closed mid-turn, `duet_native_wake` on the same message turns it into an ordinary wake |
+| `queued` / `attempted` | the peer was idle and has been woken | wait for `read_by_peer` or a reply; this alone is not proof |
+| `mailbox_only` | the recipient cannot be woken (a one-off helper, a paused pairing) and you did not ask for a wake | nothing; `why` says the reason |
 | `cooldown` | another wake to that side less than 20 s ago | batch, then repeat the same message |
 | `limit_reached` | the wake rate limit for this window | nothing; the message is in the mailbox and the peer reads it at its next work boundary. Raise `max_wakes` with `duet_native_start` only if the task needs it |
 | `courier_budget_reached` | the Claude courier estimate for this window is used | same as above |
-| `not_sent` | refused before any transport call (signed out, CLI missing, paused) | fix the stated cause and repeat; it is safe to repeat |
+| `not_sent` | refused before any transport call (signed out, CLI missing, paused, the Claude conversation is closed) | do what `fix` says and repeat; it is safe to repeat. For a closed conversation the user also gets a desktop notification |
 | `unknown` | the transport may have run | check `duet_native_status` before waking that message again |
 
 A pairing that says `paused`, `needs_user` or `completed` was stopped on purpose; `duet_native_start` (or setting a schedule) makes it active again.
@@ -55,7 +57,7 @@ A session, daily or weekly cap ("You've hit your 5-hour limit · resets 11pm") a
 
 Nothing has to be taught or paired again. Every project keeps its ID, mailbox, checkpoints and pairing in its own `.agent-duet/` folder, and older state is migrated in place the first time the new version touches it. From 2.4 on, a conversation that is already open hands its calls to the newly installed bridge by itself and is told to fetch the new tool definitions; a conversation still running an older bridge needs its MCP tools reloaded once, and so does any conversation where a tool still looks old. Re-read SKILL.md when you next use the skill, because the rules may have changed; `duet_doctor` shows the installed version.
 
-`duet_doctor upgrade=true` fetches the newest version into the checkout it was installed from and installs it. Use it when the user asks (更新 agent-duet), not on your own.
+Upgrades are automatic: once a day the bridge looks for a newer release and installs it (official repository, main branch, a fast-forward of an unmodified checkout only; `install.py --auto-upgrade off` switches that off). `duet_doctor upgrade=true` does the same at once when the user asks (更新 agent-duet), and `duet_doctor fix=true` does it at the start of a collaboration.
 
 ## The machine
 
