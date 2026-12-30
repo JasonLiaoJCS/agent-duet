@@ -354,8 +354,10 @@ def summary(result, missing):
         lines.append("  1. Reopen Codex and Claude Code once so they load the tools.")
         lines.append("     (Conversations already running Agent Duet 2.4 or later switch to the new version by themselves;")
         lines.append("      coming from 2.3 or earlier, this one reopen is needed.)")
-        lines.append("  2. In one conversation on each side, paste:")
-        lines.append("       用 agent-duet 配對這個專案：<project folder>。目標：<what you want done>。")
+        lines.append("  2. Pick your own 1-32 digits. Paste the same prompt on both sides within 10 minutes.")
+        lines.append("       Agent Duet 開配 0427")
+        lines.append("     0427 是範例，請自選數字。每組對話用相同的碼，不同專案各用不同的碼。")
+        lines.append("     Keep leading zeros. Use a different code for each simultaneous project.")
     lines += ["", "Existing projects keep their mailbox, checkpoints and pairing; nothing has to be set up again.",
               "Details as JSON: run with --json", ""]
     return chr(10).join(lines)

@@ -49,6 +49,37 @@ class PairingTests(unittest.TestCase):
         self.assertFalse(a["verified"])
         return a, c
 
+    def test_custom_codes_pair_independent_projects_in_reverse_order(self):
+        codes = ["0", "7", "0042", "42", "92837165", "9" * 32]
+        entries = []
+        for i, code in enumerate(codes):
+            root = self.root / f"project {i}"
+            root.mkdir()
+            c = dict(self.c, code=code, session=str(uuid.uuid4()), root=str(root))
+            a = dict(self.a, code=code, session=str(uuid.uuid4()))
+            entries.append((a, c) if i % 2 else (c, a))
+        with ThreadPoolExecutor(4) as pool:
+            invites = list(pool.map(self.pair, [first for first, _ in entries]))
+            matched = list(pool.map(self.pair, [second for _, second in reversed(entries)]))
+        self.assertEqual(len({m["project_id"] for m in matched}), len(codes))
+        for code, invite, (first, second), m in zip(codes, invites, entries, reversed(matched)):
+            self.assertEqual(invite["paste_into_the_other_conversation"], "Agent Duet 開配 " + code)
+            self.assertEqual(m["root"], (first | second)["root"])
+            self.assertEqual(m["peer"], first["provider"] + "-" + first["session"])
+            self.assertEqual(m["name"], second["provider"] + "-" + second["session"])
+            self.assertEqual(self.pair(first)["project_id"], m["project_id"])
+            for side in (first, second):
+                lookup = self.pair(dict(provider=side["provider"], session=side["session"], action="lookup"))
+                self.assertEqual([x["project_id"] for x in lookup["projects"]], [m["project_id"]])
+        self.assertEqual(len(self.calls), len(codes))
+
+    def test_invite_uses_generated_digits_and_rejects_overlong_codes(self):
+        with self.assertRaises(ValueError):
+            self.pair(dict(self.c, code="9" * 33))
+        pending = self.pair(dict(provider="codex", session=self.c["session"]))
+        self.assertEqual(pending["paste_into_the_other_conversation"], "Agent Duet 開配 " + pending["code"])
+        self.assertIn(pending["paste_into_the_other_conversation"], pending["next"])
+
     def test_leading_zero_and_replay(self):
         self.assertEqual(self.pair(self.a | dict(code="12"))["status"], "waiting")
         a, c = self.link()

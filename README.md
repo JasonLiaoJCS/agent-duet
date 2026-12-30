@@ -1,4 +1,4 @@
-# Agent Duet 4.0.1
+# Agent Duet 4.0.2
 
 在同一台電腦上，把你正在用的 **Codex** 和 **Claude Code** 對話配成一組。兩邊保留各自的討論脈絡，共用一個專案信箱，可以分工寫程式、互相驗收，或輪流照看長時間執行的實驗。
 
@@ -9,11 +9,29 @@
 
 [安裝](#install) · [設定 Hooks](#hooks) · [配對](#try) · [日常協作](#phrases) · [訊息與已讀](#delivery) · [實驗排班](#shifts) · [維護](#maintenance) · [排錯](#help) · [English](#english)
 
-**已經安裝好了？** 在兩邊各說一次「開配 0427」。例如，要修一個只能在特定 CSV 檔重現的問題，可以直接這樣分工。
+**開配口令**　`Agent Duet 開配 〈你自己選的數字〉`
+
+例如，你選了 `0427`，就在要配成一組的 Codex 和 Claude Code 對話各貼一次同一句話。
+
+```text
+Agent Duet 開配 0427
+```
+
+**同一組用相同的碼，不同組用不同的碼。** 可自選 1 到 32 位半形數字，保留前導零。以下三組能同時配對，先開哪一邊都可以。
+
+| 專案 | 貼到該專案的 Codex 對話 | 貼到該專案的 Claude Code 對話 |
+|---|---|---|
+| Final Project | `Agent Duet 開配 0427` | `Agent Duet 開配 0427` |
+| ML 競賽 | `Agent Duet 開配 90518` | `Agent Duet 開配 90518` |
+| 個人網站 | `Agent Duet 開配 7` | `Agent Duet 開配 7` |
+
+在同一台電腦、同一使用者帳號下，請在十分鐘內完成每組配對。兩邊可以有不同標題。每個專案使用獨立資料夾，至少一邊知道該專案的路徑即可。[配對規則與驗收](#try)
+
+也可以在口令後直接交代分工。例如，要修一個只能在特定 CSV 檔重現的問題，可以這樣說。
 
 | 對 Codex 說 | 對 Claude Code 說 |
 |---|---|
-| 開配 0427。請修目前專案的 CSV 匯入功能，只改解析器。修好後把 commit 和測試結果傳給 Claude。 | 開配 0427。請用空欄、逗號和跨行引號找出最小反例，傳給 Codex。等修好後，用同一組資料驗收。 |
+| Agent Duet 開配 0427。請修目前專案的 CSV 匯入功能，只改解析器。修好後把 commit 和測試結果傳給 Claude。 | Agent Duet 開配 0427。請用空欄、逗號和跨行引號找出最小反例，傳給 Codex。等修好後，用同一組資料驗收。 |
 
 兩邊會互傳工作需要的資訊。你可以繼續在任一邊補充要求，或直接問「哪個案例還沒過？」
 
@@ -83,10 +101,10 @@ python -X utf8 agent-duet/scripts/steer.py interrupt on
 <a id="try"></a>
 ## 3. 配對與雙向驗收
 
-在 Codex 與 Claude Code 的原對話各輸入一次 **「開配 0427」**。至少一邊知道專案路徑即可。若目前對話開在臨時資料夾，直接說「開配 0427，專案在 D:\demo」。
+在 Codex 與 Claude Code 的原對話各輸入一次 **「Agent Duet 開配 0427」**。至少一邊知道專案路徑即可。若目前對話開在臨時資料夾，直接說「Agent Duet 開配 0427，專案在 D:\demo」。
 
-- **自己選碼**　可用 1 到 32 位數字。`0427` 和 `427` 是不同的碼。第一邊登記後，另一邊須在十分鐘內加入。配對成功後靠對話身分持續連線。
-- **自動產生**　第一邊只說「開配」，把它給的六位數配對碼貼到另一邊。只要取消邀請，可以說「撤回配對碼 0427」。
+- **自己選碼**　可用 1 到 32 位半形數字。`0427` 和 `427` 是不同的碼。第一邊登記後，另一邊須在十分鐘內加入。配對成功後靠對話身分持續連線，不需要反覆輸入配對碼。
+- **自動產生**　不想自己選碼時，第一邊只說「Agent Duet 開配」，把它回覆的完整口令貼到另一邊。若要取消邀請，可以說「撤回配對碼 0427」。
 - **專案與身分**　雙方都沒指定專案時，先用私人信箱。兩邊明確指定不同路徑時會停止配對。同一專案根目錄限一組活躍搭檔。需要第二組同時改程式時，建議使用另一個 Git worktree。
 - **找回原對話**　重新開啟原對話，說「找回我的配對」。改標題不影響身分。另開同名視窗會有新的識別碼。[完整配對規則](agent-duet/references/pairing.md)
 
@@ -99,7 +117,7 @@ python -X utf8 agent-duet/scripts/steer.py interrupt on
 
 | 想完成的工作 | 怎麼說 | 誰來做 |
 |---|---|---|
-| 沿用兩邊已討論過的設計 | 「開配 0427，你負責實作，請搭檔找反例。」 | 兩個現有對話 |
+| 沿用兩邊已討論過的設計 | 「Agent Duet 開配 0427，你負責實作，請搭檔找反例。」 | 兩個現有對話 |
 | 只要一次獨立意見 | 「請另一家唯讀審查解析器，列出會失敗的輸入。」 | 新開一個有時限的 CLI 工作 |
 | 交給兩邊輪流完成與驗收 | 「在背景把匯入功能做完，所有測試通過且文件有範例才能收工。」 | 背景執行器啟動獨立 CLI |
 
@@ -226,7 +244,7 @@ python -X utf8 agent-duet/scripts/duet.py call doctor --pretty
 
 Install Python 3.10+, Git, Codex CLI and Claude Code. Sign in to both CLIs, then use the [installation commands](#install) on the computer where both conversations run. The installer registers five hooks in each client. In Codex Settings → Hooks or `/hooks`, review the Agent Duet entries for `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd`.
 
-Say **“Pair with code 0427”** in both conversations within ten minutes. Either side can specify the project path. Assign one side to implement and the other to verify. Ask for a test code in each direction while the recipient works. Look for `steered` and a matching reply without pressing Steer. A busy tool may need to return first. See [message delivery](#delivery) and [troubleshooting](#help).
+Choose your own 1–32 digits. Say **“Agent Duet 開配 0427”** or **“Agent Duet pair with code 0427”** in both conversations within ten minutes. Keep leading zeros. Use a different code and a separate folder for each simultaneous project. Either side can specify the project path. Assign one side to implement and the other to verify. Ask for a test code in each direction while the recipient works. Look for `steered` and a matching reply without pressing Steer. A busy tool may need to return first. See [message delivery](#delivery) and [troubleshooting](#help).
 
 ## 開發與授權
 

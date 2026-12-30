@@ -1,6 +1,6 @@
 ---
 name: agent-duet
-description: Pair the user's existing Codex and Claude Code conversations on one project so they keep their own context, message and wake each other, split work, review each other and continue without reminders; schedule alternating check-ins on a long task; ask the other vendor for a second opinion; or run a background Codex×Claude run. Use for cross-agent teamwork, peer review, long or multi-day work shared by both agents, and requests such as "開配 0427", "讓 Codex 和 Claude 一起做", "配對這個專案", "互相喚醒/審查", "排班", "收工", "檢查一下 agent-duet".
+description: Pair the user's existing Codex and Claude Code conversations on one project so they keep their own context, message and wake each other, split work, review each other and continue without reminders; schedule alternating check-ins on a long task; ask the other vendor for a second opinion; or run a background Codex×Claude run. Use for cross-agent teamwork, peer review, long or multi-day work shared by both agents, and requests such as "Agent Duet 開配 0427", "讓 Codex 和 Claude 一起做", "配對這個專案", "互相喚醒/審查", "排班", "收工", "檢查一下 agent-duet".
 ---
 
 # Agent Duet
@@ -26,7 +26,7 @@ Users speak freely; these are the usual requests. `duet_guide` returns this list
 
 | The user says | You do |
 |---|---|
-| 開配 / 開配 0427 | `duet_pair` with your provider, session UUID and the code as text ([pairing.md](references/pairing.md)) |
+| Agent Duet 開配 0427 / 開配 0427 | `duet_pair` with your provider, session UUID and the code as text ([pairing.md](references/pairing.md)) |
 | 用 agent-duet 配對這個專案：〈路徑〉。目標：〈…〉 | Section 3 |
 | 找回我的配對 | `duet_pair action=lookup`, then `duet_inbox handoff=true` |
 | 目前進度 | `duet_status` (`overview`, each peer's `now`) and `duet_inbox`; act on `attention` before reporting |
@@ -50,7 +50,7 @@ Users speak freely; these are the usual requests. `duet_guide` returns this list
 
 ## 3. Pairing
 
-**With a code (the usual way).** The user says 開配 with the same digits on both sides; each side calls `duet_pair` once and they find each other. Nothing to search for: when the user mentions pairing, a notice tells you your own `provider` and `session`. Details and the lost-pairing lookup: [pairing.md](references/pairing.md).
+**With a code (the usual way).** Suggest `Agent Duet 開配 0427`. Users choose 1–32 digits, the same on both sides and different for each concurrent project. Keep leading zeros. A placeholder or example is not a request to pair. For an actual pairing, each side calls `duet_pair` once and they find each other. Nothing to search for: when the user mentions pairing, a notice tells you your own `provider` and `session`. Details and the lost-pairing lookup: [pairing.md](references/pairing.md).
 
 **With a path.**
 

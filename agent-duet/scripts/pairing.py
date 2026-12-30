@@ -235,8 +235,10 @@ def pair(d, args):
     if "match" not in data:
         if time.time() >= expires:
             return {"status": "expired"}
+        invitation = "Agent Duet 開配 " + code
         return dict(status="waiting", code=code, expires_at=expires,
-                    next="在另一邊說「開配 " + code + "」。同一台電腦、同一使用者，十分鐘內有效。")
+                    paste_into_the_other_conversation=invitation,
+                    next=f"在另一邊的目標對話貼上「{invitation}」。從首次登記起十分鐘內有效。其他專案請用不同的碼。")
     match = data["match"].copy()
     if not new_match:
         _verify_ticket(d, match, data["sides"])

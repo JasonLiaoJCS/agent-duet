@@ -4,7 +4,7 @@ Use this route when the user wants their two existing Codex and Claude Code desk
 
 ## What the user does
 
-The quickest way is a code: say `開配 0427` in both conversations ([pairing.md](pairing.md)). The other way is to paste the same request into each original conversation once:
+The quickest way is a code: choose your own digits and say `Agent Duet 開配 0427` in both conversations, using a different code for each project ([pairing.md](pairing.md)). The other way is to paste the same request into each original conversation once:
 
 > 用 agent-duet 配對這個專案：`完整專案路徑`。目標：`要完成的結果`。使用兩邊原本對話的上下文，互相分工、審查到完成。只有真的需要我決定的事才問我。
 

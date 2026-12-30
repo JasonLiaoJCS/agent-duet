@@ -1,4 +1,4 @@
 interface:
-  display_name: "Agent Duet 4.0 · Codex × Claude"
-  short_description: "用配對碼串起兩個原對話，互傳訊息、分工驗收，重開後接續進度"
-  default_prompt: "用 $agent-duet 開配。請給我一組六位數配對碼，讓我在另一邊輸入。配對後確認雙向收信，保留兩邊原本的脈絡，按我交代的目標分工與驗收。"
+  display_name: "Agent Duet 4.0.2 · Codex × Claude"
+  short_description: "自選數字配對碼，兩邊輸入同一組，讓多個專案同時分工驗收"
+  default_prompt: "$agent-duet 開配 〈自訂數字配對碼〉。我會在另一邊輸入相同的碼。若尚未填入數字，請先讓我選碼。每個專案各用一組，配對後確認雙向收信。"
