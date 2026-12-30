@@ -44,6 +44,8 @@ def _steer_loaded(call, thread, text, pending, allowed):
     # live server still accepts steering for that exact id. The server checks
     # expectedTurnId atomically, even when a new turn has just taken over.
     if len(rows) != 1 or rows[0].get("status") not in ("inProgress", "interrupted"):
+        if len(rows) == 1 and rows[0].get("status") in ("completed", "failed"):
+            return _result("unavailable", reason="no_active_turn", ended_turn=rows[0].get("id"))
         return _result("unavailable", reason="no_active_turn")
     turn = rows[0].get("id")
     if not isinstance(turn, str) or not turn:

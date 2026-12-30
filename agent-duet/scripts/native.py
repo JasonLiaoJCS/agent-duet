@@ -398,7 +398,17 @@ def tell_user_unreachable(d, project, provider, why, minutes=30):
                               'The other AI is waiting for the %s conversation of this project, and it cannot be reached: %s' % (name, why)))
 
 
-def operate(d, op, a, root, state, db, project):
+def recipient_binding(d, db, name):
+    # A session may rejoin under a different name without binding that alias.
+    for alias in d.own_names(db,name):
+        row=db.execute('SELECT b.*,p.provider FROM native_bindings b JOIN peers p ON p.name=b.name '
+                       'WHERE b.name=? AND b.session=p.session',(alias,)).fetchone()
+        if row:
+            return row
+    return None
+
+
+def operate(d, op, a, root, state, db, project, *, retry_idle=True):
     schema(db)
     now=time.time()
     if op=='native_bind':
@@ -503,7 +513,7 @@ def operate(d, op, a, root, state, db, project):
         raise ValueError('Wake only a message you sent')
     if msg['ack'] and not system: return {'status':'already_acknowledged'}
     entry=db.execute('SELECT id,state FROM native_run').fetchone()
-    target=db.execute('SELECT b.*,p.provider FROM native_bindings b JOIN peers p ON p.name=b.name WHERE b.name=?',(msg['recipient'],)).fetchone()
+    target=recipient_binding(d,db,msg['recipient'])
     # What the recipient's own hook last reported. While its turn is running, the message is handed to that
     # turn at its next tool boundary: no new turn is queued behind it, and no model is called to deliver it.
     seen=steer.presence(target['provider'],target['session'],now) if target else {'state':'unknown','hooks':False}
@@ -514,7 +524,8 @@ def operate(d, op, a, root, state, db, project):
         actual=claude_status(d,root,target['session'])
         if actual in ('idle','closed'):
             steer.correct('claude',target['session'],actual,observed_at=seen.get('at'))
-            steerable,seen=steer.can_steer('claude',target['session'])
+        # A Stop can arrive even when the CLI fetched an earlier busy snapshot.
+        steerable,seen=steer.can_steer('claude',target['session'])
     pre={}
     if target and not steerable and (entry is None or entry['state'] in ('active','limit_reached')):
         pre=preflight(d,target['provider'])
@@ -614,7 +625,9 @@ def operate(d, op, a, root, state, db, project):
             # No pairing step to remember: the first wake between two bound conversations starts the pair.
             create_run(db,names,now)
         run=db.execute('SELECT * FROM native_run').fetchone()
-    binding=db.execute('SELECT b.*,p.provider FROM native_bindings b JOIN peers p ON p.name=b.name WHERE b.name=?',(msg['recipient'],)).fetchone()
+    binding=recipient_binding(d,db,msg['recipient'])
+    if not binding:
+        raise ValueError('The recipient is not bound. Have the original conversation join again.')
     since=now-run['window']
     # A transport call that was interrupted (crash, kill) must not hold its place forever.
     db.execute("UPDATE native_attempts SET state='unknown' WHERE state='sending' AND updated<?",(now-900,))
@@ -652,12 +665,22 @@ def operate(d, op, a, root, state, db, project):
     # On Codex prefer the exact turn to waiting for the next tool boundary. This
     # route never starts a new turn or needs queue preflight, even at the cap.
     direct_only = binding['provider']=='codex' and steerable
+    def publish():
+        # Publish before marking. Either Stop can now see this handoff, or
+        # we see Stop and make one fresh routing decision, including limits.
+        db.commit()
+        steer.mark(binding['provider'],binding['session'])
+        if retry_idle and not steer.can_steer(binding['provider'],binding['session'])[0]:
+            return operate(d,op,dict(a,run_id=run['id']),root,state,db,project,retry_idle=False)
+        return None
+
     if steerable and not direct_only:
         # The peer is in the middle of a turn: hand the message to that turn. Free, immediate, and it cannot pile up.
         db.execute('INSERT OR REPLACE INTO native_attempts VALUES(?,?,?,?,?)',(run['id'],msg['id'],'steering',now,
                    json.dumps({'status':'steering','peer_state':seen['state'],'carried_cost_usd':carried} if carried else {'status':'steering','peer_state':seen['state']})))
-        db.commit()
-        steer.mark(binding['provider'],binding['session'])
+        rerouted=publish()
+        if rerouted is not None:
+            return rerouted
         return {'status':'steering','sent':True,'processed_by_recipient':False,'peer_state':seen['state'],
                 'delivery':'The peer is working right now, so this message goes into its running turn at the next tool call, '
                            'or at the latest when that turn is about to end. No extra turn was queued. '
@@ -702,6 +725,12 @@ def operate(d, op, a, root, state, db, project):
                 row=db.execute('SELECT m.ack,m.seen,r.state,r.id FROM messages m LEFT JOIN native_run r ON 1=1 WHERE m.id=?',(msg['id'],)).fetchone()
                 return bool(row) and not row['ack'] and not row['seen'] and row['state']=='active' and row['id']==run['id']
             result=codex_steer(d,root,binding['session'],text,still_wanted)   # a real turn/steer when the app server can be reached
+            if result and result.get('status')=='unavailable':
+                # Only the exact turn, not an unrelated server or an empty
+                # response, can contradict the hook's busy report.
+                if seen.get('turn_id') and result.get('ended_turn')==seen['turn_id']:
+                    steer.correct('codex',binding['session'],'idle',observed_at=seen['at'])
+                result=None
             if result is None and not still_wanted():
                 # Read, acknowledged or stopped while the steer route was being tried: nothing is queued after that.
                 result={'status':'not_sent','sent':False,'processed_by_recipient':False,
@@ -746,8 +775,9 @@ def operate(d, op, a, root, state, db, project):
     db.execute('UPDATE native_attempts SET state=?,updated=?,result=? WHERE run_id=? AND message_id=?',
                (result['status'],time.time(),json.dumps(result,ensure_ascii=False),run['id'],msg['id']))
     if direct_only and result['status']=='steering':
-        db.commit()  # publish the waiting row before the hook can consume its signal
-        steer.mark(binding['provider'],binding['session'])
+        rerouted=publish()
+        if rerouted is not None:
+            return rerouted
     return compact_result(result)
 
 
@@ -802,6 +832,8 @@ def codex_steer(d, root, session, text, allowed=lambda: True):
     except Exception as exc:
         return {'status':'unknown','error':str(exc)[:300],'processed_by_recipient':False,
                 'delivery':'The steer request failed in an unclear way; it is not repeated. Check read_by_peer.'}
+    if isinstance(result,dict) and result.get('status')=='unavailable' and result.get('ended_turn'):
+        return result
     if not isinstance(result,dict) or result.get('status') in (None,'unavailable'):
         return None
     notes={'steered':'Steered into the running Codex turn.',

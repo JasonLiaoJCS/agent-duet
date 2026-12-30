@@ -13,6 +13,73 @@ from test_steer import steer, native, duet
 
 
 class Notices(fixture.Pair):
+    def test_turn_ends_during_proxy_probe(self):
+        import codex_proxy
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        def end(*args, **kw):
+            self.hook("c", "Stop")
+            return {"status": "unavailable", "reason": "no_active_turn"}
+        with patch.object(codex_proxy, "steer", side_effect=end), self.transport() as queue, \
+             patch.object(native, "preflight", return_value={"transport": ["codex"]}):
+            m = self.call("send", sender="a", recipient="c", body="x", kind="task")
+            self.assertEqual(m["wake"]["status"], "queued")
+            queue.assert_called_once()
+
+    def test_completed_header_for_unrelated_turn_cannot_force_queue(self):
+        import codex_proxy
+        self.hook("c", "UserPromptSubmit", prompt="work", turn_id="current")
+        with patch.object(codex_proxy, "steer", return_value={"status": "unavailable", "ended_turn": "older"}), self.transport() as queue:
+            m = self.call("send", sender="a", recipient="c", body="x", kind="task")
+            self.assertEqual(m["wake"]["status"], "steering")
+            queue.assert_not_called()
+
+    def test_stop_during_claude_lookup_overrides_busy_snapshot(self):
+        self.hook("a", "UserPromptSubmit", prompt="work")
+        def lookup(*args):
+            self.hook("a", "Stop")
+            return "busy"
+        with patch.object(native, "QUIET", -1), patch.object(native, "claude_status", side_effect=lookup), \
+             patch.object(native, "preflight", return_value={"transport": ["claude"]}), \
+             patch.object(native, "relay_claude", return_value={"status": "attempted"}) as relay:
+            m = self.call("send", sender="c", recipient="a", body="x", kind="task")
+            self.assertEqual(m["wake"]["status"], "attempted")
+            relay.assert_called_once()
+
+    def test_finish_clears_busy_only_for_last_project(self):
+        self.hook("c", "UserPromptSubmit", prompt="work")
+        self.call("finish", name="c", summary="done")
+        self.assertEqual(steer.presence("codex", self.ids["c"])["state"], "idle")
+
+    def test_alias_reuses_exact_bound_session(self):
+        self.call("native_start", name="a", peer="c")
+        self.call("join", name="alternate", provider="claude", session=self.ids["a"],
+                  project_name="Secret project name", goal="Secret goal text")
+        self.hook("a", "UserPromptSubmit", prompt="work")
+        m = self.call("send", sender="c", recipient="alternate", body="x", kind="task")
+        self.assertEqual(m["wake"]["status"], "steering")
+        self.assertIn("duet_inbox", str(self.hook("a", "PostToolUse")))
+
+    def test_paths_are_data_only_and_other_registrations_cannot_erase_mail(self):
+        for i in range(13):
+            steer.register("codex", self.ids["c"], self.root / ("extra %s" % i), "0" * 32, "c")
+        self.call("send", sender="a", recipient="c", body="x", wake=False)
+        card = str(self.hook("c", "SessionStart"))
+        self.assertIn(self.pid, card)
+        self.assertIn("duet_inbox", card)
+        self.assertIn("action=lookup", card)
+        self.assertNotIn(self.root.name, card)
+
+    def test_linked_settings_keep_their_link(self):
+        target, link = self.root / "target", self.root / "settings"
+        target.write_bytes(b"{}")
+        try:
+            link.symlink_to(target)
+        except OSError:
+            self.skipTest("symlink unavailable")
+        steer._save_config(link, {"test": True}, b"{}", None)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(json.loads(target.read_bytes()), {"test": True})
+
     def test_peer_read_during_cli_probe_prevents_a_wake(self):
         def read(*args):
             self.call("inbox", name="a")
