@@ -1969,6 +1969,8 @@ def wait_for_mail(args):
     while this call waits, the conversation counts as busy, so the peer's message comes straight in."""
     seconds = max(1, min(540, int(args.get("seconds", 300))))   # clients stop a tool call at 600 s
     base = {k: args[k] for k in ("root", "project_id", "name") if k in args}
+    cancelled = args.get("_cancelled")   # set by the MCP loop when the client gives the call up; never from a caller
+    gone = lambda: cancelled is not None and cancelled.is_set()
     root, state, db = connect(base["root"])
     token = uuid.uuid4().hex
     end = time.monotonic() + seconds
@@ -1982,8 +1984,13 @@ def wait_for_mail(args):
         # or extra queue entry is needed. A killed receiver loses its lease.
         renew = time.monotonic() + 2
         look = time.monotonic() + 60
-        while not peek["unread_before_fetch"] and time.monotonic() < end:
-            time.sleep(min(.5, max(0, end-time.monotonic())))
+        while not peek["unread_before_fetch"] and time.monotonic() < end and not gone():
+            if cancelled is not None:
+                cancelled.wait(min(.5, max(0, end-time.monotonic())))
+            else:
+                time.sleep(min(.5, max(0, end-time.monotonic())))
+            if gone():
+                break
             if time.monotonic() >= renew:
                 with db:
                     db.execute("UPDATE inbox_waiters SET expires=? WHERE token=?", (time.time()+5, token))
@@ -1999,12 +2006,25 @@ def wait_for_mail(args):
                 except Exception:
                     pass
             peek = operate("inbox", dict(base, peek=True, limit=1), root, state, db)
+        me = db.execute("SELECT provider,session FROM peers WHERE name=?", (base["name"],)).fetchone()
     finally:
         try:
             with db:
                 db.execute("DELETE FROM inbox_waiters WHERE token=?", (token,))
         finally:
             db.close()
+    if gone():
+        # Nobody is listening for this call's answer any more (the user interrupted, or the client timed out).
+        # Reading the mailbox now would mark mail as read that no one sees. Leave it unread, and raise the
+        # signal so a message that was promised to this wait is announced by the hook instead.
+        try:
+            import steer
+            if me is not None:
+                steer.mark(me["provider"], me["session"])
+        except Exception:
+            pass
+        return {"cancelled": True, "waited": True, "new_mail": False, "messages": [],
+                "note": "This wait was given up by its caller. Nothing was read; open mail is still in duet_inbox."}
     result = dispatch("inbox", base)
     arrived = bool(result["unread_before_fetch"])
     result.update(waited=True, new_mail=arrived,
@@ -2209,7 +2229,15 @@ def operate(op, a, root, state, db):
         if provider not in ("codex", "claude"):
             raise ValueError("provider must be codex or claude")
         session = a.get("session", "")
+        session = stable_session(session) or session   # canonical form: the hooks look a conversation up by it
         previous = db.execute("SELECT * FROM peers WHERE name=?", (name,)).fetchone()
+        if previous and previous["session"] != session and stable_session(previous["session"]) == session:
+            # Joined before sessions were stored in canonical form (for example in upper case): same conversation.
+            db.execute("UPDATE peers SET session=? WHERE name=?", (session, name))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_bindings'").fetchone():
+                db.execute("UPDATE native_bindings SET address=? WHERE name=? AND address=session", (session, name))
+                db.execute("UPDATE native_bindings SET session=? WHERE name=?", (session, name))
+            previous = db.execute("SELECT * FROM peers WHERE name=?", (name,)).fetchone()
         if previous and (previous["provider"] != provider or previous["session"] != session):
             raise ValueError("Participant ID already belongs to another session; choose a unique name")
         if previous and not session:
@@ -2416,7 +2444,7 @@ def operate(op, a, root, state, db):
         count = 0
         names = own_names(db, a["name"])
         marks = ",".join("?" * len(names))
-        for message_id in a["ids"]:
+        for message_id in message_numbers(a["ids"]):
             count += db.execute(f"UPDATE messages SET ack=?,seen=COALESCE(seen,?) WHERE id=? AND recipient IN ({marks}) AND ack IS NULL",
                                 (now, now, int(message_id), *names)).rowcount
         return {"acknowledged": count}
@@ -2596,6 +2624,10 @@ def tool_list():
 class BridgeUnavailable(Exception):
     """The file on disk could not be run (mid-copy, truncated). Keep serving with the loaded code."""
 
+class BridgeTimeout(Exception):
+    """The installed bridge started the call and did not finish in time. Unlike BridgeUnavailable this is
+    never answered by running the same call again in this process: it may already have had its effect."""
+
 ARGUMENT_ALIASES = {
     "name": ("sender", "requester", "participant", "me", "from"),
     "sender": ("name", "requester", "participant", "from"),
@@ -2609,6 +2641,26 @@ ARGUMENT_ALIASES = {
     "seconds": ("wait_seconds", "timeout_seconds"),
 }
 
+def message_numbers(value):
+    """A list of message numbers from the forms callers really send: 12, "12", "12, 13", [12, "13"].
+    Text is never walked character by character: "12" once acknowledged messages 1 and 2."""
+    if isinstance(value, bool):
+        raise ValueError("ids must be message numbers, for example [12, 13]")
+    if isinstance(value, int):
+        return [value]
+    if isinstance(value, str):
+        if not re.fullmatch(r"\s*\d+(?:\s*[,\s]\s*\d+)*\s*", value):
+            raise ValueError("ids must be message numbers, for example [12, 13]")
+        return [int(part) for part in re.findall(r"\d+", value)]
+    if isinstance(value, (list, tuple)):
+        numbers = []
+        for item in value:
+            if isinstance(item, bool) or not (isinstance(item, int) or (isinstance(item, str) and re.fullmatch(r"\s*\d+\s*", item))):
+                raise ValueError("ids must be message numbers, for example [12, 13]")
+            numbers.append(int(item))
+        return numbers
+    raise ValueError("ids must be message numbers, for example [12, 13]")
+
 def check_arguments(name, args):
     """One validation for every entry point: MCP, the CLI, and a hand-off after an upgrade."""
     if name not in DEFS:
@@ -2621,8 +2673,12 @@ def check_arguments(name, args):
             given = [o for o in others if o in args and o not in accepted]
             if len(given) == 1:
                 args[wanted] = args.pop(given[0])   # same meaning under the name another tool uses for it
-    if "ids" in accepted and isinstance(args.get("ids"), int) and not isinstance(args.get("ids"), bool):
-        args["ids"] = [args["ids"]]
+    if "ids" in accepted and "ids" in args:
+        args["ids"] = message_numbers(args["ids"])
+    for key, spec in accepted.items():
+        # "12" where a number belongs is a number; a client that sends text must not get a different message.
+        if spec.get("type") == "integer" and isinstance(args.get(key), str) and re.fullmatch(r"\s*-?\d+\s*", args[key]):
+            args[key] = int(args[key])
     unknown, missing = sorted(set(args) - set(DEFS[name][1])), sorted(set(DEFS[name][2]) - set(args))
     if unknown or missing:
         # Say exactly what is wrong, so the caller can fix the call in one step.
@@ -2638,7 +2694,10 @@ def run_installed(command, payload=None):
                               input=encode(payload) if payload is not None else None, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=590, creationflags=FLAGS)
         reply = json.loads(done.stdout) if done.returncode == 0 else None
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        raise BridgeTimeout("The call did not finish within 590 seconds and was stopped. Part of it may have happened: "
+                            "check the result (duet_status, duet_inbox, duet_job) before repeating it.")
+    except (OSError, ValueError) as exc:
         raise BridgeUnavailable(str(exc))
     if not isinstance(reply, dict) or "handoff" not in reply:
         raise BridgeUnavailable((done.stderr or "no result")[-300:])
@@ -2655,13 +2714,14 @@ def mcp():
     watcher=ChannelWatch(dispatch,emit)
     initialized = False
     announced = [VERSION]
+    waits = {}   # request id -> event that ends its duet_wait
     def upgraded_on_disk():
         current = disk_version()
         changed = current is not None and current != VERSION
         if changed and current != announced[0]:
             try:
                 run_installed(["tools", "--handoff"])  # only switch to a version that loads completely
-            except BridgeUnavailable:
+            except (BridgeUnavailable, BridgeTimeout):
                 return False
             announced[0] = current
             # Ask the client to fetch the new tool definitions; no restart, no re-pairing.
@@ -2673,6 +2733,12 @@ def mcp():
             request = json.loads(line)
             method, number = request.get("method"), request.get("id")
             if number is None:
+                if method == "notifications/cancelled":
+                    # The client gave a call up (an interrupt, its own timeout). A wait that kept running would
+                    # go on telling senders "it is listening" and then read mail nobody receives.
+                    waiting = waits.get((request.get("params") or {}).get("requestId"))
+                    if waiting is not None:
+                        waiting.set()
                 continue
             if method == "initialize":
                 initialized = True
@@ -2691,14 +2757,15 @@ def mcp():
                 if upgraded_on_disk():
                     try:
                         result = {"tools": run_installed(["tools", "--handoff"])}
-                    except BridgeUnavailable:
+                    except (BridgeUnavailable, BridgeTimeout):
                         pass
             elif method == "tools/call":
                 params = request["params"]
                 name = params["name"].removeprefix("duet_")
                 args = params.get("arguments", {})
-                handoff = name != "watch" and upgraded_on_disk()
-                def run_tool(name=name, args=args, handoff=handoff):
+                handoff = name not in ("watch", "wait") and upgraded_on_disk()   # a wait must stay cancellable: it runs here
+                given_up = threading.Event() if name == "wait" else None
+                def run_tool(name=name, args=args, handoff=handoff, given_up=given_up):
                     try:
                         if handoff:
                             try:
@@ -2707,14 +2774,30 @@ def mcp():
                             except BridgeUnavailable:
                                 pass  # mid-upgrade: this process still has a complete, working copy
                         check_arguments(name, args)
+                        if name == "watch" and not args.get("project_id"):
+                            found = project_id_of(args.get("root"))   # watch does not pass through dispatch, which fills this in
+                            if found:
+                                args = dict(args, project_id=found)
+                        if name == "wait":
+                            args = dict(args, _cancelled=given_up)
                         value=watcher.bind(args) if name=='watch' else dispatch(name,args)
                         return {"content": [{"type": "text", "text": encode(value)}]}
+                    except BridgeTimeout as exc:
+                        return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
                     except Exception as exc:
                         return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
                 if (name == "job" and isinstance(args, dict) and args.get("wait_seconds")) or name == "wait":
                     # A long wait answers on its own thread, so cancel and status still get through.
-                    threading.Thread(target=lambda number=number, run_tool=run_tool: emit(
-                        {"jsonrpc": "2.0", "id": number, "result": run_tool()}), daemon=True).start()
+                    def answer(number=number, run_tool=run_tool, given_up=given_up):
+                        try:
+                            reply = run_tool()
+                        finally:
+                            waits.pop(number, None)
+                        if given_up is None or not given_up.is_set():
+                            emit({"jsonrpc": "2.0", "id": number, "result": reply})   # a cancelled request gets no answer
+                    if given_up is not None:
+                        waits[number] = given_up
+                    threading.Thread(target=answer, daemon=True).start()
                     continue
                 result = run_tool()
             else:

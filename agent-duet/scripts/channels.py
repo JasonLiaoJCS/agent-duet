@@ -10,6 +10,10 @@ class ChannelWatch:
         self.thread.start()
     def bind(self,args):
         self.dispatch('inbox',dict(args,peek=True))  # validate the binding without producing a read receipt
+        if not args.get('project_id'):
+            # project_id may be left out everywhere else; the folder names its project. Resolved before anything
+            # is stored, so a call that cannot be completed leaves no binding behind.
+            args=dict(args,project_id=self.dispatch('status',{'root':args['root']})['project']['id'])
         with self.lock:
             if self.binding and self.binding!=args:
                 raise ValueError('This MCP connection is already bound to a different participant/project; reconnect before changing it')
