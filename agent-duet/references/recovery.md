@@ -32,8 +32,8 @@ The bridge does not fail quietly. When a wake or a consultation is refused for t
 | `steering` / `steered` | the peer is working: the message is announced inside its running turn (at the next tool call, at the latest when the turn is about to end) | nothing; free and not rate limited. If the app was closed mid-turn, `duet_native_wake` on the same message turns it into an ordinary wake |
 | `queued` / `attempted` | the peer was idle and has been woken | wait for `read_by_peer` or a reply; this alone is not proof |
 | `mailbox_only` | the recipient cannot be woken (a one-off helper, a paused pairing) and you did not ask for a wake | nothing; `why` says the reason |
-| `cooldown` | another wake to that side less than 20 s ago | batch, then repeat the same message |
-| `limit_reached` | the wake rate limit for this window | nothing; the message is in the mailbox and the peer reads it at its next work boundary. Raise `max_wakes` with `duet_native_start` only if the task needs it |
+| `cooldown` | another wake to that side less than 20 s ago | nothing; it is recorded as `deferred` and goes out by itself at your next mailbox check. Batch your findings rather than sending several handoffs in a row |
+| `limit_reached` | the wake rate limit for this window | nothing; it is recorded as `deferred`, a working peer is still told inside its turn, and the wake goes out by itself once the window allows it. Raise `max_wakes` with `duet_native_start` only if the task needs it |
 | `courier_budget_reached` | the Claude courier estimate for this window is used | same as above |
 | `not_sent` | refused before any transport call (signed out, CLI missing, paused, the Claude conversation is closed) | do what `fix` says and repeat; it is safe to repeat. For a closed conversation the user also gets a desktop notification |
 | `unknown` | the transport may have run | check `duet_native_status` before waking that message again |

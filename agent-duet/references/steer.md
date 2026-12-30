@@ -49,9 +49,23 @@ What a hook prints becomes high-priority context, so it is deliberately bare: a 
 
 `duet_wait` returns as soon as new mail arrives for you, or after `seconds` (default 300, at most 540), with the same content as `duet_inbox`. While it waits your conversation counts as working, so the peer's reply comes straight in. Never write a polling loop, and never keep a turn alive just to look busy: with nothing else to do and nothing expected soon, end the turn; a message that needs you wakes you.
 
+## A handoff that has not arrived
+
+The delivery decision is not made only once. Whenever you read your mailbox (`duet_inbox`) or wait (`duet_wait`, once a minute), the bridge looks again at your own handoffs that asked for a wake, are still unread and never reached a transport: `steering` (still waiting for a tool boundary), `deferred` (the wake was put off by the 20-second interval, the window limit, a sign-in or an account limit) and `not_sent`. Looking again means making the same decision with what is true now:
+
+- a Claude conversation whose turn ended without a sign (the user interrupted it, or it hit a usage limit) is found idle in the app's own session list and woken;
+- a peer that is still working keeps its in-turn delivery; a long tool call never earns a queue entry;
+- a wake that was put off goes out once the reason has passed.
+
+It runs in a short process of its own, so reading mail never waits for it; `rechecking` in the inbox result names the message numbers. Each message is looked at no more often than every three minutes and at most six times. Never looked at again: a message sent with `wake=false` or as a plain `message`, anything the peer has read or acknowledged, anything a transport may already carry (`queued`, `attempted`, `unknown`, `failed`), and anything on a paused, finished or earlier pairing.
+
+`awaiting_peer` tells you what a stuck handoff is waiting for: after ten minutes as `steering` or as `steered` without being opened, or three minutes as `deferred`, `not_sent` or `unknown`, the entry carries `waiting_minutes` and a `next` line. `steered` and unread means the peer was told inside its turn and did not open the message; it is not announced twice, so name that message number in your next handoff or ask the user to look at that conversation. In every case: never send the handoff again.
+
+`duet_native_status` reports `wakes_in_window` (wakes that started a turn, the only ones that count against the limit) apart from `delivered_in_turn`.
+
 ## When a conversation cannot be reached
 
 - `not_sent` with `reason: identity_unverified`: that Claude conversation is not open. The bridge shows the user a desktop notification (at most once per half hour per project); pass the `fix` on in one line and keep working on what does not depend on it. Nothing has to be paired again.
 - `reason: title_not_unique`: several open Claude conversations share the title and no current address is on record. That conversation renames itself to something unique and calls `duet_join` again with its `ListAgents` address.
-- A pending `steering` that was never picked up (the app was closed mid-turn) becomes an ordinary wake when you call `duet_native_wake` on the same message; never send the message again.
+- A pending `steering` that was never picked up is looked at again by itself (next section); never send the message again.
 - Signed out, account limit, a missing CLI: [recovery.md](recovery.md).
