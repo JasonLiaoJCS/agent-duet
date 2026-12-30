@@ -2715,6 +2715,7 @@ def mcp():
     initialized = False
     announced = [VERSION]
     waits = {}   # request id -> event that ends its duet_wait
+    waiting_threads = []
     def upgraded_on_disk():
         current = disk_version()
         changed = current is not None and current != VERSION
@@ -2795,9 +2796,11 @@ def mcp():
                             waits.pop(number, None)
                         if given_up is None or not given_up.is_set():
                             emit({"jsonrpc": "2.0", "id": number, "result": reply})   # a cancelled request gets no answer
+                    worker = threading.Thread(target=answer, daemon=True)
                     if given_up is not None:
                         waits[number] = given_up
-                    threading.Thread(target=answer, daemon=True).start()
+                        waiting_threads.append(worker)
+                    worker.start()
                     continue
                 result = run_tool()
             else:
@@ -2807,6 +2810,12 @@ def mcp():
         except Exception as exc:
             emit({"jsonrpc": "2.0", "id": request.get("id") if isinstance(request, dict) else None,
                           "error": {"code": -32600, "message": str(exc)}})
+    # The client is gone (the conversation closed, the app quit). End every open wait now and let it take its
+    # lease away, so no sender is told "it is listening" for the seconds the lease would otherwise live on.
+    for given_up in list(waits.values()):
+        given_up.set()
+    for worker in waiting_threads:
+        worker.join(timeout=3)
     watcher.close()
 
 def main():

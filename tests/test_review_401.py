@@ -148,6 +148,33 @@ class AbandonedWaitTests(Pair):
             proc.stdout.close()
 
 
+    def test_a_wait_ends_with_its_connection_and_leaves_no_lease_behind(self):
+        env = dict(os.environ, AGENT_DUET_HOME=self.home.name)
+        proc = subprocess.Popen([sys.executable, '-X', 'utf8', str(SCRIPTS / 'duet.py'), 'mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, encoding='utf-8', env=env)
+        try:
+            for message in ({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+                            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'duet_wait', 'arguments': dict(self.base, name='c', seconds=300)}}):
+                proc.stdin.write(json.dumps(message) + '\n')
+                proc.stdin.flush()
+            for _ in range(100):
+                if self.waiters():
+                    break
+                time.sleep(0.1)
+            self.assertEqual(self.waiters(), 1)
+            proc.stdin.close()                                              # the conversation closed
+            proc.wait(timeout=20)
+            root, state, db = duet.connect(str(self.root))
+            try:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM inbox_waiters').fetchone()[0], 0)   # removed, not left to expire
+            finally:
+                db.close()
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+
+
 class MessageNumberTests(Pair):
     def test_text_is_never_walked_character_by_character(self):
         for _ in range(12):
