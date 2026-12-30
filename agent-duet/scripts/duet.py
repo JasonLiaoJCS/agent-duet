@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 TERMINAL = {"completed", "failed", "cancelled", "timed_out", "interrupted"}
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -303,6 +303,33 @@ def peer_now(row):
         return steer.presence(row["provider"], row["session"])["state"]
     except Exception:
         return "unknown"
+
+def waiting_hint(db, message, wake, now):
+    """For a handoff the peer has not read: what it is waiting for, and the one thing that would move it.
+    Read-only, and silent while everything is on its ordinary course."""
+    if message["seen"] is not None or wake is None:
+        return {}
+    minutes = round((now - wake["updated"]) / 60)
+    state = wake["state"]
+    if state == "steering" and minutes >= 10:
+        row = db.execute("SELECT provider,session FROM peers WHERE name=?", (message["recipient"],)).fetchone()
+        doing = peer_now(row) if row else "unknown"
+        if doing in ("busy", "busy_stale"):
+            why = ("Its conversation still reports a running turn, so this is announced at its next tool call or when the turn ends "
+                   "(a long tool call delays that). If the user interrupted that turn, it arrives with their next prompt there: "
+                   "ask the user to look at that conversation.")
+        else:
+            why = "Its conversation is %s now; this is being delivered the ordinary way at your next mailbox check." % doing
+        return {"waiting_minutes": minutes, "peer_now": doing, "next": why + " Never send it again."}
+    if state in ("deferred", "not_sent") and minutes >= 3:
+        return {"waiting_minutes": minutes,
+                "next": "Not delivered yet. It is looked at again by itself while you keep working (duet_inbox, duet_wait); "
+                        "duet_native_status check=true says what is in the way. Never send it again."}
+    if state in ("unknown", "failed") and minutes >= 3:
+        return {"waiting_minutes": minutes,
+                "next": "The transport may have run, so it is not repeated. read_by_peer or a reply settles it; "
+                        "duet_native_status shows the transport result."}
+    return {}
 
 def peer(db, name, touch=True):
     identifier(name)
@@ -1949,12 +1976,23 @@ def wait_for_mail(args):
         # A matching receiver is already inside the original turn. No hook, CLI
         # or extra queue entry is needed. A killed receiver loses its lease.
         renew = time.monotonic() + 2
+        look = time.monotonic() + 60
         while not peek["unread_before_fetch"] and time.monotonic() < end:
             time.sleep(min(.5, max(0, end-time.monotonic())))
             if time.monotonic() >= renew:
                 with db:
                     db.execute("UPDATE inbox_waiters SET expires=? WHERE token=?", (time.time()+5, token))
                 renew = time.monotonic() + 2
+            if time.monotonic() >= look:
+                # Waiting on the peer is exactly when a handoff that never arrived has to be noticed.
+                look = time.monotonic() + 60
+                try:
+                    import native
+                    with db:
+                        due = native.recheck_due(db, own_names(db, base["name"]), time.time())
+                    start_rechecks(base["root"], due)
+                except Exception:
+                    pass
             peek = operate("inbox", dict(base, peek=True, limit=1), root, state, db)
     finally:
         try:
@@ -1965,8 +2003,8 @@ def wait_for_mail(args):
     result = dispatch("inbox", base)
     arrived = bool(result["unread_before_fetch"])
     result.update(waited=True, new_mail=arrived,
-                  note=None if arrived else "Nothing new arrived in %d s. awaiting_peer shows what the peer has not handled yet; "
-                                            "if it is idle and you are blocked on it, duet_native_wake that message." % seconds)
+                  note=None if arrived else "Nothing new arrived in %d s. awaiting_peer shows what the peer has not handled yet and, "
+                                            "for anything that is stuck, what it is waiting for. Never send a handoff again." % seconds)
     return result
 
 def dispatch(operation, args):
@@ -2075,8 +2113,8 @@ def dispatch(operation, args):
     if operation == "send" and target is not None and not result.get("duplicate"):
         try:
             import steer
-            if not wake or target["provider"] != "codex":
-                steer.mark(target["provider"], target["session"])  # Codex wakes try the active turn first
+            if not wake:
+                steer.mark(target["provider"], target["session"])   # a working peer is told at its next tool call
             result["peer_now"] = steer.presence(target["provider"], target["session"])["state"]
         except Exception:
             pass
@@ -2100,7 +2138,33 @@ def dispatch(operation, args):
                               "note": "The transport may have run. Check native_status before waking this message again."}
     if operation == "send" and "wake" in result:
         result["gui_woken"] = result["wake"].get("status") in ("steering", "steered", "queued", "attempted")
+        if target is not None and result["wake"].get("status") not in ("steering", "steered", "queued", "attempted", "receiving", "unknown"):
+            # No transport is carrying it. Raised only now, after the wake had its say: a signal raised earlier
+            # let the hook announce the message before its delivery record existed, which then never settled.
+            try:
+                import steer
+                steer.mark(target["provider"], target["session"])
+            except Exception:
+                pass
+    if operation == "inbox":
+        start_rechecks(args["root"], result.pop("_recheck", None), result)
     return result
+
+def start_rechecks(root, ids, result=None):
+    """Hand the look at waiting handoffs to a short process of its own: a courier can take two minutes,
+    and reading the mailbox must never wait for it."""
+    if not ids:
+        return
+    if result is not None:
+        result["rechecking"] = {"message_ids": ids, "note": "Your handoffs that asked for a wake and are still unread are being "
+                                                           "looked at again in the background. Nothing to do; never send them again."}
+    if os.environ.get("AGENT_DUET_NO_SCHEDULER") == "1":
+        return   # the test-suite starts no background process and calls the look directly
+    try:
+        popen([sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "recheck", "--root", str(root), "--json", encode(ids)],
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 def operate(op, a, root, state, db):
     now = time.time()
@@ -2196,7 +2260,8 @@ def operate(op, a, root, state, db):
             run = db.execute("SELECT * FROM native_run").fetchone()
             if run:
                 window = run["window"] if "window" in run.keys() else 28800
-                used = db.execute("SELECT COUNT(*) FROM native_attempts WHERE run_id=? AND updated>=?", (run["id"], now - window)).fetchone()[0]
+                used = db.execute("SELECT COUNT(*) FROM native_attempts WHERE run_id=? AND updated>=? AND state NOT IN ('steering','steered','deferred')",
+                                  (run["id"], now - window)).fetchone()[0]
                 pairing = {"state": run["state"], "between": [run["first_peer"], run["second_peer"]],
                            "wakes_used": used, "max_wakes": run["max_wakes"], "window_hours": round(window / 3600, 2)}
         running = [dict(r) for r in db.execute("SELECT id,provider,tier,status FROM jobs WHERE status NOT IN ('completed','failed','cancelled','timed_out','interrupted')")]
@@ -2311,14 +2376,25 @@ def operate(op, a, root, state, db):
                        (now, *[m["id"] for m in messages]))
         # Your own handoffs the peer has not handled yet. An entry disappears when the peer answers or acknowledges it.
         waking = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_attempts'").fetchone())
+        if messages and waking and a.get("peek") is not True:
+            # Read through the mailbox: a delivery that was still waiting for a tool boundary is done.
+            db.execute("UPDATE native_attempts SET state='steered',updated=? WHERE state='steering' AND message_id IN (%s)"
+                       % ",".join("?" * len(messages)), (now, *[m["id"] for m in messages]))
         awaiting = []
         for r in db.execute(f"SELECT id,recipient,kind,created,seen FROM messages WHERE sender IN ({marks}) AND ack IS NULL ORDER BY id DESC LIMIT 10", names):
-            wake = db.execute("SELECT state FROM native_attempts WHERE message_id=? ORDER BY updated DESC LIMIT 1", (r["id"],)).fetchone() if waking else None
-            awaiting.append({"message_id": r["id"], "recipient": r["recipient"], "kind": r["kind"],
-                             "age_minutes": round((now - r["created"]) / 60), "wake": wake["state"] if wake else "not woken",
-                             "read_by_peer": r["seen"] is not None})
+            wake = db.execute("SELECT state,updated FROM native_attempts WHERE message_id=? ORDER BY updated DESC LIMIT 1", (r["id"],)).fetchone() if waking else None
+            entry = {"message_id": r["id"], "recipient": r["recipient"], "kind": r["kind"],
+                     "age_minutes": round((now - r["created"]) / 60), "wake": wake["state"] if wake else "not woken",
+                     "read_by_peer": r["seen"] is not None}
+            entry.update(waiting_hint(db, r, wake, now))
+            awaiting.append(entry)
         result = {"messages": messages, "ack_required": True, "awaiting_peer": awaiting,
                   "pending": total, "unread_before_fetch": unread, "remaining": max(0, total-len(messages))}
+        if waking and a.get("peek") is not True:
+            import native
+            due = native.recheck_due(db, names, now)
+            if due:
+                result["_recheck"] = due
         if total > len(messages):
             result["next_after_id"] = messages[-1]["id"] if "after_id" in a and messages else 0
         if a.get("handoff"):
@@ -2647,7 +2723,7 @@ def mcp():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["mcp", "worker", "call", "tools", "selfcare"])
+    parser.add_argument("command", choices=["mcp", "worker", "call", "tools", "selfcare", "recheck"])
     parser.add_argument("operation", nargs="?")
     parser.add_argument("--json", help="Arguments JSON; prefer --file for shell-safe input")
     parser.add_argument("--file", help="UTF-8 JSON arguments file, or - for stdin")
@@ -2664,6 +2740,9 @@ def main():
         run_worker(args.root, args.job_id)
     elif args.command == "selfcare":
         print(encode(selfcare()))
+    elif args.command == "recheck":
+        import native
+        print(encode(native.recheck_run(sys.modules[__name__], args.root, json.loads(args.json or "[]"))))
     else:
         args.operation = (args.operation or "").removeprefix("duet_")   # `call duet_inbox` means `call inbox`
         raw = Path(args.file).read_text(encoding="utf-8-sig") if args.file and args.file != "-" else sys.stdin.read() if args.file == "-" else args.json or "{}"

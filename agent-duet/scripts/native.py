@@ -39,6 +39,57 @@ def schema(db):
 
 
 FOREVER = 10 * 365 * 86400
+FREE = "('steering','steered','deferred')"   # attempt states that started no turn: never counted, never rate limited
+RECHECK_GAP = 180                             # seconds before a handoff that is still unread is looked at again
+RECHECK_TRIES = 6                             # looks per message; after that it waits for the peer or the user
+
+
+def recheck_due(db, names, now):
+    """This conversation's own handoffs that asked for a wake, are still unread, and were not handed to a
+    transport: still waiting for a tool boundary, put off, or not sent. Returns their message IDs and claims
+    the look, so two callers never re-examine the same message at once. Nothing is sent here.
+
+    Never included: a message sent with wake=false or as a plain message (it has no attempt), one that was
+    read or acknowledged, one whose transport may have run (queued, attempted, unknown, failed), and anything
+    on a paused, finished or earlier pairing."""
+    if not names or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_attempts'").fetchone():
+        return []
+    run=db.execute('SELECT id,state FROM native_run').fetchone()
+    if not run or run['state']!='active':
+        return []
+    db.execute('CREATE TABLE IF NOT EXISTS native_rechecks (message_id INTEGER PRIMARY KEY, at REAL NOT NULL, tries INTEGER NOT NULL)')
+    marks=','.join('?'*len(names))
+    ids=[r[0] for r in db.execute(
+        "SELECT a.message_id FROM native_attempts a JOIN messages m ON m.id=a.message_id "
+        "LEFT JOIN native_rechecks r ON r.message_id=a.message_id "
+        "WHERE a.run_id=? AND a.state IN ('steering','deferred','not_sent') AND m.sender IN (%s) "
+        "AND m.ack IS NULL AND m.seen IS NULL AND a.updated<=? AND COALESCE(r.at,0)<=? AND COALESCE(r.tries,0)<? "
+        "ORDER BY a.message_id LIMIT 3" % marks,(run['id'],*names,now-RECHECK_GAP,now-RECHECK_GAP,RECHECK_TRIES))]
+    for message_id in ids:
+        db.execute('INSERT INTO native_rechecks VALUES(?,?,1) ON CONFLICT(message_id) DO UPDATE SET at=excluded.at,tries=tries+1',(message_id,now))
+    return ids
+
+
+def recheck_run(d, root, ids):
+    """Look again at each message: the same decision as the first time, with what is true now. A Claude
+    conversation whose turn ended without saying so is found idle in the app's own session list and woken;
+    a peer that is still working keeps its in-turn delivery and gets no queue entry. Runs in its own short
+    process, so reading the mailbox never waits for a CLI."""
+    done={}
+    for message_id in ids[:3]:
+        try:
+            path,state,db=d.connect(root)
+            try:
+                row=db.execute('SELECT sender,seen,ack FROM messages WHERE id=?',(int(message_id),)).fetchone()
+            finally:
+                db.close()
+            if not row or row['seen'] or row['ack']:
+                done[int(message_id)]='already read'
+                continue
+            done[int(message_id)]=d.dispatch('native_wake',{'root':str(root),'name':row['sender'],'message_id':int(message_id)}).get('status')
+        except Exception as exc:   # a refusal (paused, unbound) is an answer, not a failure of the sender's work
+            done[int(message_id)]='not_sent: %s' % str(exc)[:120]
+    return done
 
 
 def create_run(db, names, now, cap=80, hours=8.0, budget=2.0):
@@ -366,7 +417,8 @@ def operate(d, op, a, root, state, db, project):
         usage=None
         if run:
             since=now-run['window']
-            usage={'wakes_in_window':db.execute('SELECT COUNT(*) FROM native_attempts WHERE run_id=? AND updated>=?',(run['id'],since)).fetchone()[0],
+            usage={'wakes_in_window':db.execute("SELECT COUNT(*) FROM native_attempts WHERE run_id=? AND updated>=? AND state NOT IN %s" % FREE,(run['id'],since)).fetchone()[0],
+                   'delivered_in_turn':db.execute("SELECT COUNT(*) FROM native_attempts WHERE run_id=? AND updated>=? AND state IN ('steering','steered')",(run['id'],since)).fetchone()[0],
                    'max_wakes':run['max_wakes'],'window_hours':round(run['window']/3600,2)}
         return {'bindings':[dict(r) for r in db.execute('SELECT * FROM native_bindings')],
             'run':dict(run) if run else None,'usage':usage,
@@ -477,6 +529,8 @@ def operate(d, op, a, root, state, db, project):
             return {'status':'steering','duplicate':True,'sent':False,'processed_by_recipient':False,'peer_state':seen['state'],
                     'delivery':'Still waiting for the next tool boundary of the peer\'s running turn (or its end). Nothing to do.'}
         previous=None   # the turn ended, or its hook is not running: deliver it the ordinary way now
+    if previous and previous['state']=='deferred':
+        previous=None   # a wake that was put off (cooldown, limit, sign-in): nothing was sent, so this is simply the next try
     if previous and previous['state']=='not_sent' and previous['run_id']==(run['id'] if run else None):
         # Nothing reached the conversation: retrying is safe. Keep its cost in the window's accounting.
         item=json.loads(previous['result'])
@@ -529,8 +583,8 @@ def operate(d, op, a, root, state, db, project):
     # is never counted and never refused. `refused` is what a transport call would be told right now.
     refused=None
     reservation={}
-    count,oldest=db.execute("SELECT COUNT(*),MIN(updated) FROM native_attempts WHERE run_id=? AND state NOT IN ('steering','steered') "
-                            "AND (updated>=? OR state='sending')",(run['id'],since)).fetchone()
+    count,oldest=db.execute("SELECT COUNT(*),MIN(updated) FROM native_attempts WHERE run_id=? AND state NOT IN %s "
+                            "AND (updated>=? OR state='sending')" % FREE,(run['id'],since)).fetchone()
     if count>=run['max_wakes']:
         refused={'status':'limit_reached','sent':False,'processed_by_recipient':False,
                 'retry_after_seconds':max(1,round(oldest+run['window']-now)),
@@ -539,7 +593,7 @@ def operate(d, op, a, root, state, db, project):
     if not refused:
         # The burst interval is about other messages to the same side; retrying this one after it was not sent is not a burst.
         recent=db.execute("SELECT MAX(a.updated) FROM native_attempts a JOIN messages m ON m.id=a.message_id WHERE a.run_id=? AND m.recipient=? "
-                          "AND a.message_id<>? AND a.state NOT IN ('steering','steered')",(run['id'],msg['recipient'],msg['id'])).fetchone()[0]
+                          "AND a.message_id<>? AND a.state NOT IN %s" % FREE,(run['id'],msg['recipient'],msg['id'])).fetchone()[0]
         if recent and now-recent<20:
             refused={'status':'cooldown','retry_after_seconds':round(20-(now-recent),1),'sent':False,
                     'instruction':'Batch pending findings. Retry this SAME message after the interval; do not create another.'}
@@ -570,6 +624,10 @@ def operate(d, op, a, root, state, db, project):
                            'or at the latest when that turn is about to end. No extra turn was queued. '
                            'Its reply or acknowledgment is the proof it acted; duet_inbox awaiting_peer shows read_by_peer.'}
     if refused and not direct_only:
+        # Remember that this message was meant to wake the peer. It costs nothing and is not counted; the
+        # sender's next look at its mailbox tries again, so a wake that was put off is never simply forgotten.
+        db.execute('INSERT OR IGNORE INTO native_attempts VALUES(?,?,?,?,?)',(run['id'],msg['id'],'deferred',now,
+                   json.dumps({'status':refused.get('status'),'deferred':True,'retry_after_seconds':refused.get('retry_after_seconds')})))
         db.commit()
         if refused.get('needs_user'):
             helped=d.prompt_login(binding['provider'])
