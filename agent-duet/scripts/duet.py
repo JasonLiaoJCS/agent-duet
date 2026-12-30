@@ -2150,18 +2150,18 @@ def dispatch(operation, args):
         start_rechecks(args["root"], result.pop("_recheck", None), result)
     return result
 
-def start_rechecks(root, ids, result=None):
+def start_rechecks(root, claim, result=None):
     """Hand the look at waiting handoffs to a short process of its own: a courier can take two minutes,
     and reading the mailbox must never wait for it."""
-    if not ids:
+    if not claim or not claim.get("ids"):
         return
     if result is not None:
-        result["rechecking"] = {"message_ids": ids, "note": "Your handoffs that asked for a wake and are still unread are being "
+        result["rechecking"] = {"message_ids": claim["ids"], "note": "Your handoffs that asked for a wake and are still unread are being "
                                                            "looked at again in the background. Nothing to do; never send them again."}
     if os.environ.get("AGENT_DUET_NO_SCHEDULER") == "1":
         return   # the test-suite starts no background process and calls the look directly
     try:
-        popen([sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "recheck", "--root", str(root), "--json", encode(ids)],
+        popen([sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "recheck", "--root", str(root), "--json", encode(claim)],
               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
@@ -2742,7 +2742,7 @@ def main():
         print(encode(selfcare()))
     elif args.command == "recheck":
         import native
-        print(encode(native.recheck_run(sys.modules[__name__], args.root, json.loads(args.json or "[]"))))
+        print(encode(native.recheck_run(sys.modules[__name__], args.root, json.loads(args.json or "{}"))))
     else:
         args.operation = (args.operation or "").removeprefix("duet_")   # `call duet_inbox` means `call inbox`
         raw = Path(args.file).read_text(encoding="utf-8-sig") if args.file and args.file != "-" else sys.stdin.read() if args.file == "-" else args.json or "{}"

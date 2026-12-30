@@ -53,10 +53,10 @@ def recheck_due(db, names, now):
     read or acknowledged, one whose transport may have run (queued, attempted, unknown, failed), and anything
     on a paused, finished or earlier pairing."""
     if not names or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_attempts'").fetchone():
-        return []
+        return {}
     run=db.execute('SELECT id,state FROM native_run').fetchone()
     if not run or run['state']!='active':
-        return []
+        return {}
     db.execute('CREATE TABLE IF NOT EXISTS native_rechecks (message_id INTEGER PRIMARY KEY, at REAL NOT NULL, tries INTEGER NOT NULL)')
     marks=','.join('?'*len(names))
     ids=[r[0] for r in db.execute(
@@ -65,30 +65,54 @@ def recheck_due(db, names, now):
         "WHERE a.run_id=? AND a.state IN ('steering','deferred','not_sent') AND m.sender IN (%s) "
         "AND m.ack IS NULL AND m.seen IS NULL AND a.updated<=? AND COALESCE(r.at,0)<=? AND COALESCE(r.tries,0)<? "
         "ORDER BY a.message_id LIMIT 3" % marks,(run['id'],*names,now-RECHECK_GAP,now-RECHECK_GAP,RECHECK_TRIES))]
+    claimed=[]
     for message_id in ids:
-        db.execute('INSERT INTO native_rechecks VALUES(?,?,1) ON CONFLICT(message_id) DO UPDATE SET at=excluded.at,tries=tries+1',(message_id,now))
-    return ids
+        # Two callers can pick the same message at the same moment. The claim itself decides: only the one
+        # whose write still finds the look due gets it.
+        done=db.execute('INSERT INTO native_rechecks VALUES(?,?,1) ON CONFLICT(message_id) DO UPDATE SET at=excluded.at,tries=tries+1 '
+                        'WHERE native_rechecks.at<=? AND native_rechecks.tries<?',(message_id,now,now-RECHECK_GAP,RECHECK_TRIES))
+        if done.rowcount==1:
+            claimed.append(message_id)
+    if not claimed:
+        return {}
+    project=db.execute('SELECT id FROM project WHERE singleton=1').fetchone()
+    return {'project_id':project['id'],'run_id':run['id'],'ids':claimed}
 
 
-def recheck_run(d, root, ids):
-    """Look again at each message: the same decision as the first time, with what is true now. A Claude
-    conversation whose turn ended without saying so is found idle in the app's own session list and woken;
-    a peer that is still working keeps its in-turn delivery and gets no queue entry. Runs in its own short
-    process, so reading the mailbox never waits for a CLI."""
+def recheck_run(d, root, claim):
+    """Look again at each claimed message: the same decision as the first time, with what is true now. A
+    Claude conversation whose turn ended without saying so is found idle in the app's own session list and
+    woken; a peer that is still working keeps its in-turn delivery and gets no queue entry. Runs in its own
+    short process, so reading the mailbox never waits for a CLI.
+
+    The claim names the project and the pairing it was made for. Right before each look everything is
+    checked again against them, so a claim cannot reach a folder that now holds another project, a pairing
+    that was stopped or replaced meanwhile, or a message that was never meant to wake anyone."""
     done={}
-    for message_id in ids[:3]:
+    if not isinstance(claim,dict) or not isinstance(claim.get('ids'),list):
+        return done
+    for message_id in claim['ids'][:3]:
         try:
+            message_id=int(message_id)
             path,state,db=d.connect(root)
             try:
-                row=db.execute('SELECT sender,seen,ack FROM messages WHERE id=?',(int(message_id),)).fetchone()
+                schema(db)
+                project=db.execute('SELECT id FROM project WHERE singleton=1').fetchone()
+                run=db.execute('SELECT id,state FROM native_run').fetchone()
+                row=db.execute("SELECT m.sender FROM messages m JOIN native_attempts a ON a.message_id=m.id "
+                               "WHERE m.id=? AND a.run_id=? AND a.state IN ('steering','deferred','not_sent') "
+                               "AND m.seen IS NULL AND m.ack IS NULL",(message_id,claim.get('run_id'))).fetchone()
             finally:
                 db.close()
-            if not row or row['seen'] or row['ack']:
-                done[int(message_id)]='already read'
-                continue
-            done[int(message_id)]=d.dispatch('native_wake',{'root':str(root),'name':row['sender'],'message_id':int(message_id)}).get('status')
+            if not project or project['id']!=claim.get('project_id') or not run or run['id']!=claim.get('run_id') or run['state']!='active':
+                done[message_id]='skipped: the pairing changed'
+            elif not row:
+                done[message_id]='skipped: read, settled or not waiting for a wake'
+            else:
+                done[message_id]=d.dispatch('native_wake',{'root':str(root),'project_id':project['id'],'name':row['sender'],
+                                                           'run_id':run['id'],'message_id':message_id}).get('status')
         except Exception as exc:   # a refusal (paused, unbound) is an answer, not a failure of the sender's work
-            done[int(message_id)]='not_sent: %s' % str(exc)[:120]
+            done[message_id]='not_sent: %s' % str(exc)[:120]
     return done
 
 

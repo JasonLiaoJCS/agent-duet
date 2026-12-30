@@ -61,9 +61,19 @@ class Pair(unittest.TestCase):
         root, state, db = duet.connect(str(self.root))
         try:
             with db:
-                return native.recheck_due(db, duet.own_names(db, name), time.time() + later)
+                self.claim = native.recheck_due(db, duet.own_names(db, name), time.time() + later)
+                return self.claim.get('ids', [])
         finally:
             db.close()
+
+    def look(self, message_id, **changed):
+        root, state, db = duet.connect(str(self.root))
+        try:
+            claim = {'project_id': db.execute('SELECT id FROM project').fetchone()[0],
+                     'run_id': db.execute('SELECT id FROM native_run').fetchone()[0], 'ids': [message_id]}
+        finally:
+            db.close()
+        return native.recheck_run(duet, str(self.root), claim | changed)
 
     def tables(self):
         root, state, db = duet.connect(str(self.root))
@@ -164,7 +174,10 @@ class RecheckTests(Pair):
             result = self.call('inbox', name='a')
         self.assertEqual(result['rechecking']['message_ids'], [m])
         command = spawn.call_args.args[0]
-        self.assertEqual(command[command.index('recheck'):], ['recheck', '--root', str(self.root), '--json', json.dumps([m])])
+        self.assertEqual(command[command.index('recheck'):-1], ['recheck', '--root', str(self.root), '--json'])
+        claim = json.loads(command[-1])
+        self.assertEqual((claim['ids'], claim['project_id']), ([m], self.call('status')['project']['id']))
+        self.assertTrue(claim['run_id'])
         self.assertNotIn('_recheck', result)
 
     def test_an_interrupted_claude_conversation_is_woken_when_the_sender_looks_again(self):
@@ -176,7 +189,7 @@ class RecheckTests(Pair):
         with patch.object(duet, 'cli', return_value=['claude']), patch.object(native.time, 'time', return_value=later), \
              patch.object(native.subprocess, 'run', return_value=idle), \
              patch.object(native, 'relay_claude', return_value={'status': 'attempted', 'reported_cost_usd': 0.001}) as relay:
-            self.assertEqual(native.recheck_run(duet, str(self.root), [m]), {m: 'attempted'})
+            self.assertEqual(self.look(m), {m: 'attempted'})
         relay.assert_called_once()
         self.assertEqual(self.attempt(m), 'attempted')
         self.assertEqual(self.due('c', 10 * native.RECHECK_GAP), [])        # handed to a transport: never looked at again
@@ -187,7 +200,7 @@ class RecheckTests(Pair):
             m = self.call('send', sender='a', recipient='c', body='x', kind='task')['message_id']
             later = time.time() + 3600                                      # an hour inside one tool call
             with patch.object(native.time, 'time', return_value=later):
-                self.assertEqual(native.recheck_run(duet, str(self.root), [m]), {m: 'steering'})
+                self.assertEqual(self.look(m), {m: 'steering'})
             self.assertFalse(any('--thread' in c.args[0] for c in run.call_args_list))
         self.assertEqual(self.attempt(m), 'steering')
 
@@ -198,13 +211,51 @@ class RecheckTests(Pair):
             self.call('inbox', name='c')
             self.assertEqual(self.attempt(m), 'steered')                    # reading the mailbox settles the delivery
             before = run.call_count
-            self.assertEqual(native.recheck_run(duet, str(self.root), [m]), {m: 'already read'})
+            self.assertIn('skipped', self.look(m)[m])
             self.assertEqual(run.call_count, before)
 
+    def test_a_look_is_bound_to_the_project_and_pairing_it_was_claimed_for(self):
+        self.hook('c', 'UserPromptSubmit', prompt='work')
+        with self.codex_cli(), self.transport() as run:
+            waiting = self.call('send', sender='a', recipient='c', body='x', kind='task')['message_id']
+            held = self.call('send', sender='a', recipient='c', body='x', kind='task', wake=False)['message_id']
+            before = run.call_count
+            self.assertIn('skipped', self.look(held)[held])                 # asking by hand cannot wake what was held back
+            self.assertIn('pairing changed', self.look(waiting, project_id='0' * 32)[waiting])   # the folder holds another project now
+            self.assertIn('pairing changed', self.look(waiting, run_id='an earlier pairing')[waiting])
+            self.call('finish', name='a', pause_only=True)
+            self.assertIn('pairing changed', self.look(waiting)[waiting])   # paused after the claim: the pause wins
+            self.assertEqual(native.recheck_run(duet, str(self.root), [waiting]), {})   # a bare list is not a claim
+            self.assertEqual(run.call_count, before)
+        self.assertEqual(self.attempt(held), None)
+
+    def test_two_callers_at_the_same_moment_claim_a_message_once(self):
+        self.hook('c', 'UserPromptSubmit', prompt='work')
+        with self.codex_cli(), self.transport():
+            m = self.call('send', sender='a', recipient='c', body='x', kind='task')['message_id']
+        now = time.time() + native.RECHECK_GAP + 5
+        first, second = duet.connect(str(self.root))[2], duet.connect(str(self.root))[2]
+        try:
+            names = duet.own_names(first, 'a')
+            a = native.recheck_due(first, names, now)
+            first.commit()
+            b = native.recheck_due(second, names, now)
+            second.commit()
+            # And when both picked it before either wrote, the claim itself lets only one through.
+            late = second.execute('INSERT INTO native_rechecks VALUES(?,?,1) ON CONFLICT(message_id) DO UPDATE SET at=excluded.at,tries=tries+1 '
+                                  'WHERE native_rechecks.at<=? AND native_rechecks.tries<?', (m, now, now - native.RECHECK_GAP, native.RECHECK_TRIES))
+            second.commit()
+            self.assertEqual(late.rowcount, 0)
+        finally:
+            first.close()
+            second.close()
+        self.assertEqual((a.get('ids'), b), ([m], {}))
+
     def test_the_look_runs_as_its_own_program(self):
-        done = subprocess.run([sys.executable, '-X', 'utf8', str(SCRIPTS / 'duet.py'), 'recheck', '--root', str(self.root), '--json', '[99999]'],
+        claim = json.dumps({'project_id': self.call('status')['project']['id'], 'run_id': 'none', 'ids': [99999]})
+        done = subprocess.run([sys.executable, '-X', 'utf8', str(SCRIPTS / 'duet.py'), 'recheck', '--root', str(self.root), '--json', claim],
                               capture_output=True, text=True, encoding='utf-8', timeout=60)
-        self.assertEqual(json.loads(done.stdout), {'99999': 'already read'}, done.stderr)
+        self.assertIn('skipped', json.loads(done.stdout)['99999'], done.stderr)
 
 
 class WaitingHintTests(Pair):
