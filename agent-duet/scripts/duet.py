@@ -2799,6 +2799,8 @@ def mcp():
                     worker = threading.Thread(target=answer, daemon=True)
                     if given_up is not None:
                         waits[number] = given_up
+                        # A long-lived MCP server can handle thousands of successive waits.
+                        waiting_threads[:] = [t for t in waiting_threads if t.is_alive()]
                         waiting_threads.append(worker)
                     worker.start()
                     continue
@@ -2814,8 +2816,9 @@ def mcp():
     # lease away, so no sender is told "it is listening" for the seconds the lease would otherwise live on.
     for given_up in list(waits.values()):
         given_up.set()
+    deadline = time.monotonic() + 3
     for worker in waiting_threads:
-        worker.join(timeout=3)
+        worker.join(timeout=max(0, deadline-time.monotonic()))
     watcher.close()
 
 def main():
