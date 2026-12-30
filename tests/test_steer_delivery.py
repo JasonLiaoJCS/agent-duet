@@ -13,6 +13,38 @@ from test_steer import steer, native, duet
 
 
 class Notices(fixture.Pair):
+    def test_peer_read_during_cli_probe_prevents_a_wake(self):
+        def read(*args):
+            self.call("inbox", name="a")
+            return {"transport": ["claude"]}
+        with patch.object(native, "preflight", side_effect=read), patch.object(native, "relay_claude") as relay:
+            m = self.call("send", sender="c", recipient="a", body="x", kind="task")
+            relay.assert_not_called()
+            self.assertEqual(m["wake"]["status"], "steered")
+
+    def test_hook_wins_race_with_preflight(self):
+        def announce(*args):
+            self.assertIn("duet_inbox", str(self.hook("c", "UserPromptSubmit", prompt="work")))
+            return {"transport": ["codex"]}
+        with patch.object(native, "preflight", side_effect=announce), self.transport() as queue:
+            m = self.call("send", sender="a", recipient="c", body="x", kind="task")
+            queue.assert_not_called()
+            self.assertEqual(m["wake"]["status"], "steered")
+
+    def test_retry_that_arrives_by_hook_preserves_earlier_cost(self):
+        self.hook("a", "UserPromptSubmit", prompt="work")
+        m = self.call("send", sender="c", recipient="a", body="x", kind="task")
+        _, _, db = duet.connect(self.root)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE native_attempts SET state='not_sent',result=? WHERE message_id=?",
+                       (json.dumps({"reported_cost_usd": 0.013}), m["message_id"]))
+        self.call("native_wake", name="c", message_id=m["message_id"])
+        self.assertIn("duet_inbox", str(self.hook("a", "PostToolUse")))
+        row = db.execute("SELECT state,result FROM native_attempts WHERE message_id=?", (m["message_id"],)).fetchone()
+        self.assertEqual(row["state"], "steered")
+        self.assertEqual(json.loads(row["result"])["carried_cost_usd"], 0.013)
+
     def test_high_priority_jump_does_not_bury_older_mail(self):
         for i in range(2 * steer.MAX_INJECT + 1):
             kind = "message" if i == 0 else "task" if i % 2 == 0 else "cancel"

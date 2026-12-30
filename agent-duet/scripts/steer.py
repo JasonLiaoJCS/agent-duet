@@ -485,10 +485,20 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
             ids = [r["id"] for r in take]
             db.executemany("INSERT INTO hook_notices VALUES(?)", [(i,) for i in ids])
             if attempts:
-                db.execute("UPDATE native_attempts SET state='steered',updated=?,result=? WHERE state='steering' AND message_id IN (%s)"
-                           % ",".join("?" * len(ids)),
-                           (now, json.dumps({"status": "steered", "delivery": "announced inside the running turn",
-                                             "processed_by_recipient": False}), *ids))
+                # A hook can also win after a cooldown or a failed dispatch.
+                # Preserve the cost of any earlier attempt in the budget window.
+                waiting = db.execute("SELECT run_id,message_id,result FROM native_attempts "
+                                     "WHERE state IN ('steering','deferred','not_sent') AND message_id IN (%s)"
+                                     % ",".join("?" * len(ids)), ids).fetchall()
+                for row in waiting:
+                    result = json.loads(row["result"])
+                    result.update(status="steered", delivery="announced inside the running turn",
+                                  processed_by_recipient=False)
+                    result.pop("deferred", None)
+                    result.pop("retry_after_seconds", None)
+                    db.execute("UPDATE native_attempts SET state='steered',updated=?,result=? "
+                               "WHERE run_id=? AND message_id=?",
+                               (now, json.dumps(result), row["run_id"], row["message_id"]))
             db.commit()
             if len(rows) > MAX_INJECT:
                 mark(provider, session)

@@ -552,6 +552,7 @@ def operate(d, op, a, root, state, db, project):
             db.commit()
             return {'status':'steering','duplicate':True,'sent':False,'processed_by_recipient':False,'peer_state':seen['state'],
                     'delivery':'Still waiting for the next tool boundary of the peer\'s running turn (or its end). Nothing to do.'}
+        carried=float(json.loads(previous['result']).get('carried_cost_usd') or 0)
         previous=None   # the turn ended, or its hook is not running: deliver it the ordinary way now
     if previous and previous['state']=='deferred':
         previous=None   # a wake that was put off (cooldown, limit, sign-in): nothing was sent, so this is simply the next try
@@ -588,6 +589,20 @@ def operate(d, op, a, root, state, db, project):
             db.commit()
             return {'status':'not_sent','sent':False,'processed_by_recipient':False,'error':'the collaboration was paused or finished before this wake went out'}
         raise ValueError('Native collaboration is %s; call native_start to resume it' % run['state'])
+    # During preflight a recipient may read the inbox, or a hook handling
+    # other mail can already include this message. Never launch a second turn.
+    announced=(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hook_notices'").fetchone()
+               and db.execute('SELECT 1 FROM hook_notices WHERE message_id=?',(msg['id'],)).fetchone())
+    if msg['seen'] or announced:
+        result={'status':'steered','duplicate':True,'sent':False,'processed_by_recipient':False,
+                'delivery':'Already read by the peer.' if msg['seen'] else 'Already announced by a hook.'}
+        if run and run['state']=='active':
+            if carried:
+                result['carried_cost_usd']=carried
+            db.execute('INSERT OR REPLACE INTO native_attempts VALUES(?,?,?,?,?)',
+                       (run['id'],msg['id'],'steered',now,json.dumps(result)))
+        db.commit()
+        return result
     if not run or not same or run['state']=='limit_reached':
         if not bound_pair(db,names):
             raise ValueError('Both conversations must join and bind themselves (duet_join with address, or duet_native_bind) before a wake')
