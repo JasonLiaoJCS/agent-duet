@@ -278,6 +278,18 @@ class WaitingHintTests(Pair):
         self.assertEqual((entry['read_by_peer'], entry['wake']), (True, 'steered'))
         self.assertNotIn('next', entry)                                     # read: it is the peer's turn now
 
+    def test_a_notice_the_peer_did_not_act_on_is_pointed_out(self):
+        self.hook('c', 'UserPromptSubmit', prompt='work')
+        with self.codex_cli(), self.transport():
+            m = self.call('send', sender='a', recipient='c', body='x', kind='task')['message_id']
+        self.assertIsNotNone(self.hook('c', 'PostToolUse'))                 # told inside its turn, but it never opens the mailbox
+        self.assertEqual(self.attempt(m), 'steered')
+        with patch.object(duet.time, 'time', return_value=time.time() + 20 * 60):
+            entry = self.call('inbox', name='a', peek=True)['awaiting_peer'][0]
+        self.assertEqual((entry['wake'], entry['read_by_peer']), ('steered', False))
+        self.assertIn('has not opened it', entry['next'])
+        self.assertEqual(self.due('a', 20 * 60), [])                        # announced is delivered: no second delivery is attempted
+
     def test_a_hold_back_or_a_plain_message_carries_no_hint(self):
         self.hook('c', 'UserPromptSubmit', prompt='work')
         self.call('send', sender='a', recipient='c', body='x', kind='task', wake=False)

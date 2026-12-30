@@ -321,6 +321,11 @@ def waiting_hint(db, message, wake, now):
         else:
             why = "Its conversation is %s now; this is being delivered the ordinary way at your next mailbox check." % doing
         return {"waiting_minutes": minutes, "peer_now": doing, "next": why + " Never send it again."}
+    if state == "steered" and minutes >= 10:
+        return {"waiting_minutes": minutes,
+                "next": "The peer was told about this inside its turn and has not opened it yet. It stays in its duet_inbox and is "
+                        "not announced a second time: name this message number in your next handoff, or ask the user to look at "
+                        "that conversation. Never send it again."}
     if state in ("deferred", "not_sent") and minutes >= 3:
         return {"waiting_minutes": minutes,
                 "next": "Not delivered yet. It is looked at again by itself while you keep working (duet_inbox, duet_wait); "
