@@ -508,19 +508,40 @@ def user_dir():
     """Per-user state shared by every installed copy (Codex and Claude load the same file)."""
     return Path(os.environ.get("AGENT_DUET_HOME") or Path.home() / ".agent-duet")
 
-def models_state():
+def _model_file_io(operation, *args):
+    # Windows readers can keep a file open briefly without FILE_SHARE_DELETE.
+    # Retry only the file operation, never the caller's state mutation.
+    for attempt in range(7):
+        try:
+            return operation(*args)
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 6:
+                raise
+            time.sleep(.01 * 2**attempt)
+
+
+def models_state(*, for_update=False):
     try:
-        data = json.loads((user_dir() / "models.json").read_text(encoding="utf-8-sig"))
+        path = user_dir() / "models.json"
+        data = json.loads(_model_file_io(path.read_text, "utf-8-sig"))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        return {}
+    except OSError:
+        if for_update:
+            raise  # don't overwrite preferences we couldn't read
         return {}
 
 def save_models_state(data):
     folder = user_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / ("models.json.%d.tmp" % os.getpid())
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
-    os.replace(tmp, folder / "models.json")
+    tmp = folder / ("models.json.%s.tmp" % uuid.uuid4().hex)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+        _model_file_io(os.replace, tmp, folder / "models.json")
+    finally:
+        if tmp.exists():
+            _model_file_io(tmp.unlink, True)
 
 class models_lock:
     """Short cross-process lock for models.json, so one process never writes back another's stale copy."""
@@ -532,7 +553,7 @@ class models_lock:
         while self.fd is None:
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
                 try:
                     if time.time() - self.path.stat().st_mtime > 60:
                         self.path.unlink()  # left behind by a process that died
@@ -540,23 +561,21 @@ class models_lock:
                 except OSError:
                     pass
                 if time.monotonic() > end:
-                    break  # never block the bridge on a lock; the write below is still atomic
+                    raise TimeoutError("Model preferences are busy. No changes were written.")
                 time.sleep(.05)
-            except OSError:
-                break
         return self
     def __exit__(self, *exc):
         if self.fd is not None:
             os.close(self.fd)
             try:
-                self.path.unlink()
+                _model_file_io(self.path.unlink)
             except OSError:
                 pass
 
 def change_models_state(mutate):
     """Re-read under the lock and change only the keys this caller owns."""
     with models_lock():
-        state = models_state()
+        state = models_state(for_update=True)
         mutate(state)
         save_models_state(state)
         return state

@@ -85,6 +85,34 @@ class UpdatePermissionTests(HomeCase):
             self.assertEqual(result['updated'], expected, (before, after, code))
             self.assertEqual('error' in result, not expected)
 
+    def test_sharing_violation_retries_replace_without_repeating_the_mutation(self):
+        duet.save_models_state({"auto_update": False})
+        replace = os.replace
+        calls = []
+        def busy(source, target):
+            calls.append(source)
+            if len(calls) < 3:
+                error = PermissionError("still open")
+                error.winerror = 32
+                raise error
+            replace(source, target)
+        mutations = []
+        def mutate(state):
+            mutations.append(1)
+            state["n"] = 1
+        with patch.object(os, "replace", side_effect=busy):
+            duet.change_models_state(mutate)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(mutations, [1])
+        self.assertEqual(duet.models_state(), {"auto_update": False, "n": 1})
+
+    def test_failed_replace_preserves_settings_and_cleans_up(self):
+        duet.save_models_state({"auto_update": False})
+        with patch.object(os, "replace", side_effect=PermissionError("denied")), self.assertRaises(PermissionError):
+            duet.change_models_state(lambda state: state.update(auto_update=True))
+        self.assertEqual(duet.models_state(), {"auto_update": False})
+        self.assertEqual(list(duet.user_dir().glob("*.tmp")), [])
+
     def test_concurrent_writers_do_not_lose_each_others_keys(self):
         def writer(key):
             for i in range(25):
