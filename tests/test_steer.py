@@ -212,7 +212,8 @@ class DeliveryTests(Pair):
             for _ in range(6):
                 self.assertEqual(self.call('send', sender='a', recipient='c', body='x', kind='task')['wake']['status'], 'steering')
             run.assert_not_called()
-        self.assertEqual(self.call('native_status')['usage']['wakes_in_window'], 6)   # shown, but none of them was refused
+        usage = self.call('native_status')['usage']
+        self.assertEqual((usage['wakes_in_window'], usage['delivered_in_turn']), (0, 6))   # reported apart: none of them started a turn
 
     def test_a_steer_that_was_never_picked_up_becomes_a_real_wake(self):
         self.hook('c', 'UserPromptSubmit', prompt='work')

@@ -60,6 +60,24 @@ class PairingTests(unittest.TestCase):
             self.assertEqual([m["id"] for m in rows], [peer["incoming_id"]])
         self.assertEqual(len(self.calls), 1)
 
+    def test_reusing_the_same_code_checks_live_pair_and_goal(self):
+        a, c = self.link()
+        duet.dispatch("set_goal", dict(self.base, name=c["name"], expected_goal=c["goal"], goal="Check the parser"))
+        self.assertEqual(self.pair(self.c)["goal"], "Check the parser")
+        duet.dispatch("native_stop", dict(self.base, name=c["name"]))
+        for who in (self.a, self.c):
+            with self.assertRaisesRegex(ValueError, "stopped"):
+                self.pair(who)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_reused_folder_does_not_accept_a_cached_match(self):
+        self.link()
+        state = self.root / ".agent-duet" / "state.sqlite3"
+        state.rename(state.with_suffix(".bak"))
+        with self.assertRaisesRegex(ValueError, "original mailbox"):
+            self.pair(self.a)
+        self.assertFalse(state.exists())
+
     def test_no_project_room_and_generated_code(self):
         one = self.pair(dict(provider="claude", session=self.a["session"]))
         self.assertRegex(one["code"], "^[0-9]{6}$")

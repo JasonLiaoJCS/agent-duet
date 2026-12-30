@@ -78,6 +78,31 @@ def _match(d, first, second, ticket):
                     names=names, messages=ids, mailbox_only=not (first["root"] or second["root"]))
 
 
+def _verify_ticket(d, match, sides):
+    """A matched ticket can outlive a pause, a new goal, or even the entire folder."""
+    try:
+        root = Path(match["root"]).resolve(strict=True)
+        uri = (root / ".agent-duet" / "state.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            project = db.execute("SELECT * FROM project WHERE id=? AND root=?",
+                                 (match["project_id"], os.path.normcase(str(root)))).fetchone()
+            run = db.execute("SELECT * FROM native_run").fetchone()
+            if not project or not run:
+                raise ValueError("This code no longer refers to the original project. Use a new code.")
+            if run["state"] != "active":
+                raise ValueError("Pairing is stopped. Resume explicitly with duet_native_start first.")
+            expected = [(s["provider"], s["session"]) for s in sides]
+            if ([d.conversation(db, n) for n in match["names"]] != expected or
+                    {d.conversation(db, run[k]) for k in ("first_peer", "second_peer")} != set(expected)):
+                raise ValueError("The active pair has changed. Use the current conversations.")
+            match.update(project_name=project["name"], goal=project["goal"],
+                         goal_check=any(s["goal"] and s["goal"] != project["goal"] for s in sides))
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("Could not confirm the original mailbox. Check the project before pairing again.") from exc
+
+
 def lookup(d, provider, session):
     """Recover this exact session, even with hooks disabled. Never start a timer or resume a project."""
     registry = d.user_dir() / "sessions" / f"{provider}-{session}.json"
@@ -203,14 +228,18 @@ def pair(d, args):
         deadline = time.monotonic() + wait
         while "match" not in data and time.monotonic() < deadline:
             time.sleep(min(.3, max(0, deadline - time.monotonic())))
-            row = reg.execute("SELECT data FROM tickets WHERE key=?", (key,)).fetchone()
+            row = reg.execute("SELECT data FROM tickets WHERE key=? AND expires>?", (key, time.time())).fetchone()
             if not row or (current := json.loads(row[0]))["ticket"] != data["ticket"]:
                 return {"status": "expired"}
             data = current
     if "match" not in data:
+        if time.time() >= expires:
+            return {"status": "expired"}
         return dict(status="waiting", code=code, expires_at=expires,
                     next="在另一邊說「開配 " + code + "」。同一台電腦、同一使用者，十分鐘內有效。")
     match = data["match"].copy()
+    if not new_match:
+        _verify_ticket(d, match, data["sides"])
     names, ids = match.pop("names"), match.pop("messages")
     result = dict(match, status="paired", name=names[index], peer=names[1-index],
                   incoming_id=ids[1-index], outgoing_id=ids[index], verified=False,

@@ -219,28 +219,58 @@ def command(python, script, provider):
 
 def _ours(entry):
     cmd = entry.get("command") if isinstance(entry, dict) else None
-    return isinstance(cmd, str) and bool(re.search(
-        r'(?:^|/)' + re.escape(MARK) + r'["\x27]?\s+hook\s+(?:codex|claude)\s*\Z', cmd.replace("\\", "/").lower()))
+    if not isinstance(cmd, str):
+        return False
+    # Match the complete generated invocation. A wrapper, an echo of the
+    # command, or an unrelated script whose name shares a suffix is not ours.
+    return bool(re.fullmatch(
+        r'(?:"[^"]+"|[^\s"]+) -S -X utf8 (?:"(?:[^"]*/)?' + re.escape(MARK) +
+        r'"|(?:[^\s"]*/)?' + re.escape(MARK) + r') hook (?:codex|claude)',
+        cmd.replace("\\", "/"), re.I))
+
+
+def _managed(groups):
+    return [h for group in groups if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for h in group["hooks"] if _ours(h)]
+
+
+def _set_event(table, event, cmd):
+    groups = table.get(event)
+    if groups is not None and not isinstance(groups, list):
+        raise ValueError("unexpected hook configuration")
+    kept = []
+    mine = {"hooks": [{"type": "command", "command": cmd, "timeout": 3 if event == "Interrupt" else 15}]}
+    if event == "PostToolUse":
+        mine["matcher"] = "*"
+    inserted = False
+    for group in groups or []:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            kept.append(group)
+            continue
+        others = [h for h in group["hooks"] if not _ours(h)]
+        if len(others) == len(group["hooks"]):
+            kept.append(group)  # also preserve deliberately empty groups
+            continue
+        if others:
+            kept.append(dict(group, hooks=others))
+        if cmd and not inserted:
+            kept.append(mine)
+            inserted = True
+    if cmd and not inserted:
+        kept.append(mine)
+    if kept:
+        table[event] = kept
+    elif groups:
+        del table[event]
 
 
 def merge_hooks(config, cmd):
-    """Add or refresh our entries in a hooks table; leave everybody else's alone. Returns True if it changed."""
-    hooks = config.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
+    hooks = config.setdefault("hooks", {})
     before = json.dumps(hooks, sort_keys=True)
     for event in EVENTS:
-        groups = [g for g in hooks.get(event, []) if isinstance(g, dict)] if isinstance(hooks.get(event), list) else []
-        kept = []
-        for group in groups:
-            inner = [h for h in group.get("hooks", []) if not _ours(h)] if isinstance(group.get("hooks"), list) else []
-            if inner or not isinstance(group.get("hooks"), list):
-                kept.append(dict(group, hooks=inner) if isinstance(group.get("hooks"), list) else group)
-        mine = {"hooks": [{"type": "command", "command": cmd, "timeout": 15}]}
-        if event == "PostToolUse":
-            mine = dict(matcher="*", **mine)
-        hooks[event] = kept + [mine]
-    config["hooks"] = hooks
+        _set_event(hooks, event, cmd)
+    if cmd.endswith(" hook codex") and _managed(hooks.get("Interrupt") or []):
+        _set_event(hooks, "Interrupt", cmd)  # preserve opt-in on upgrade
     return json.dumps(hooks, sort_keys=True) != before
 
 
@@ -248,27 +278,57 @@ def strip_hooks(config):
     hooks = config.get("hooks")
     if not isinstance(hooks, dict):
         return False
-    changed = False
-    for event in list(hooks):
-        if not isinstance(hooks[event], list):
-            continue
-        kept = []
-        for group in hooks[event]:
-            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-                inner = [h for h in group["hooks"] if not _ours(h)]
-                if len(inner) != len(group["hooks"]):
-                    changed = True
-                if inner:
-                    kept.append(dict(group, hooks=inner))
-            else:
-                kept.append(group)
-        if kept:
-            hooks[event] = kept
-        else:
-            del hooks[event]
-    if not hooks:
+    before = json.dumps(hooks, sort_keys=True)
+    for event in (*EVENTS, "Interrupt"):
+        if isinstance(hooks.get(event), list):
+            _set_event(hooks, event, None)
+    changed = json.dumps(hooks, sort_keys=True) != before
+    if changed and not hooks:
         config.pop("hooks", None)
     return changed
+
+
+def _save_config(path, config, original, backup):
+    import tempfile
+    from pathlib import Path
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if backup and original is not None:
+        backup(str(path))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            tmp = handle.name
+            json.dump(config, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise OSError("Hook settings changed during installation. Retry to merge the new settings.")
+        os.replace(tmp, path)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def configure_interrupt(enabled):
+    """Opt in separately. A routine update must not demand a sixth trust decision."""
+    from pathlib import Path
+    from install import backup
+    path = Path(hook_files()["codex"])
+    original = path.read_bytes()
+    config = json.loads(original.decode("utf-8-sig"))
+    table = config["hooks"]
+    cmd = None
+    if enabled:
+        installed = _managed(table.get("PostToolUse", []))
+        if len(installed) != 1 or not installed[0]["command"].endswith(" hook codex"):
+            raise ValueError("Install Agent Duet for Codex first.")
+        cmd = installed[0]["command"]
+    before = json.dumps(table, sort_keys=True)
+    _set_event(table, "Interrupt", cmd)
+    if json.dumps(table, sort_keys=True) != before:
+        _save_config(path, config, original, lambda p: backup(Path(p)))
+    return ("Review the Agent Duet Interrupt entry in Codex Settings > Hooks or /hooks."
+            if enabled else "Agent Duet Interrupt hook removed.")
 
 
 def hook_files(claude_home=None, codex_home=None):
@@ -279,11 +339,12 @@ def hook_files(claude_home=None, codex_home=None):
 
 def install_hooks(provider, path, cmd, backup=None):
     """Register the hook for one app. Any other setting and anybody else's hooks are kept as they are."""
-    config = {}
+    config, original = {}, None
     if os.path.exists(path):
         try:
-            with open(path, encoding="utf-8-sig") as handle:
-                config = json.load(handle)
+            with open(path, "rb") as handle:
+                original = handle.read()
+            config = json.loads(original.decode("utf-8-sig"))
         except (OSError, ValueError) as exc:
             return "not changed (%s could not be read: %s)" % (os.path.basename(path), exc)
         if not isinstance(config, dict):
@@ -295,32 +356,20 @@ def install_hooks(provider, path, cmd, backup=None):
         return "not changed (unexpected hooks format in %s)" % os.path.basename(path)
     if not merge_hooks(config, cmd):
         return "already registered"
-    if backup and os.path.exists(path):
-        backup(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".agent-duet-tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(config, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
+    _save_config(path, config, original, backup)
     return "registered"
 
 
 def remove_hooks(path, backup=None):
     try:
-        with open(path, encoding="utf-8-sig") as handle:
-            config = json.load(handle)
+        with open(path, "rb") as handle:
+            original = handle.read()
+        config = json.loads(original.decode("utf-8-sig"))
     except (OSError, ValueError):
         return False
     if not isinstance(config, dict) or not strip_hooks(config):
         return False
-    if backup:
-        backup(path)
-    tmp = path + ".agent-duet-tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(config, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
+    _save_config(path, config, original, backup)
     return True
 
 
@@ -389,12 +438,14 @@ def _told(provider, session):
 
 
 def collect(provider, session, projects, urgent_only, now, in_turn=False):
-    """Mail this conversation has not been pointed at yet. Each message is announced once: the highest
-    announced number per project is remembered, and a wake that was waiting for a tool boundary is
-    marked as delivered. urgent_only: just the messages whose sender asked for a wake (or a
-    cancellation), on an active pairing."""
+    """Claim notices per message, atomically with the transport receipt.
+
+    A later cancellation may jump ahead of a whole page of earlier handoffs.
+    An ID watermark alone would then silently swallow all of those handoffs.
+    Read old watermarks for 4.0 upgrades, but never advance them.
+    """
     import sqlite3
-    out, told, changed = [], _told(provider, session), False
+    out, told = [], _told(provider, session)
     for project in projects:
         root = project.get("root") or ""
         key = str(project.get("project_id")) + ":" + os.path.normcase(os.path.abspath(root))
@@ -403,6 +454,7 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
             db = _open(root)
             if db is None:
                 continue
+            db.execute("BEGIN IMMEDIATE")
             info = _identity(db, project)
             names = [r[0] for r in db.execute("SELECT name FROM peers WHERE provider=? AND session=? ORDER BY seen DESC", (provider, session))
                      if NAME.match(r[0] or "")]
@@ -410,7 +462,7 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
                 continue
             marks = ",".join("?" * len(names))
             attempts = _has(db, "native_attempts")
-            waiting = {r[0] for r in db.execute("SELECT message_id FROM native_attempts WHERE state='steering'")} if attempts else set()
+            db.execute("CREATE TABLE IF NOT EXISTS hook_notices (message_id INTEGER PRIMARY KEY)")
             last = int(told.get(key) or 0)
             # Filter before applying a limit. Old unread mail, or a long run
             # of cancelled tasks, cannot hide a new urgent handoff.
@@ -420,7 +472,7 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
             if (in_turn or urgent_only) and attempts and provider == "codex":
                 eligible += " AND id NOT IN (SELECT message_id FROM native_attempts WHERE state IN ('steered','sending','unknown'))"
             rows = db.execute(f"SELECT id,sender,kind FROM messages WHERE recipient IN ({marks}) "
-                              f"AND ack IS NULL AND seen IS NULL AND {eligible} "
+                              f"AND ack IS NULL AND seen IS NULL AND {eligible} AND id NOT IN (SELECT message_id FROM hook_notices) "
                               "ORDER BY CASE kind WHEN 'cancel' THEN 0 WHEN 'task' THEN 1 ELSE 2 END, id LIMIT ?",
                               (*names, last, MAX_INJECT+1)).fetchall()
             if urgent_only or in_turn:
@@ -431,15 +483,13 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
                 continue
             take = rows[:MAX_INJECT]
             ids = [r["id"] for r in take]
-            delivered = [i for i in ids if i in waiting]
-            if delivered:
-                with db:
-                    db.execute("UPDATE native_attempts SET state='steered',updated=?,result=? WHERE state='steering' AND message_id IN (%s)"
-                               % ",".join("?" * len(delivered)),
-                               (now, json.dumps({"status": "steered", "delivery": "announced inside the running turn",
-                                                 "processed_by_recipient": False}), *delivered))
-            told[key] = max(last, max(ids))
-            changed = True
+            db.executemany("INSERT INTO hook_notices VALUES(?)", [(i,) for i in ids])
+            if attempts:
+                db.execute("UPDATE native_attempts SET state='steered',updated=?,result=? WHERE state='steering' AND message_id IN (%s)"
+                           % ",".join("?" * len(ids)),
+                           (now, json.dumps({"status": "steered", "delivery": "announced inside the running turn",
+                                             "processed_by_recipient": False}), *ids))
+            db.commit()
             if len(rows) > MAX_INJECT:
                 mark(provider, session)
             out.append({"root": root, "project_id": info["id"], "me": names[0], "more": len(rows) > MAX_INJECT,
@@ -451,11 +501,6 @@ def collect(provider, session, projects, urgent_only, now, in_turn=False):
         finally:
             if db is not None:
                 db.close()
-    if changed:
-        try:
-            _write(_path("told", provider, session), told)
-        except OSError:
-            pass
     return out
 
 
@@ -539,9 +584,9 @@ def revive_timers(roots):
             pass
 
 
-def stale_wake(prompt, projects):
+def stale_wake(prompt, projects, provider, session):
     """A queued wake for a message that was handled meanwhile. Returns the message number, or None."""
-    if NOTICE not in (prompt or ""):
+    if not (prompt or "").startswith(NOTICE):
         return None
     found = re.search(r"\{[^\n]*\"message_id\"[^\n]*\}", prompt)
     if not found:
@@ -559,7 +604,17 @@ def stale_wake(prompt, projects):
         try:
             if info.get("project_id") != project.get("project_id") or not _identity(db, project):
                 return None
-            row = db.execute("SELECT ack FROM messages WHERE id=?", (number,)).fetchone()
+            row = db.execute("SELECT m.id,m.sender,m.recipient,m.ack FROM messages m "
+                             "JOIN peers p ON p.name=m.recipient WHERE m.id=? AND p.provider=? AND p.session=?",
+                             (number, provider, session)).fetchone()
+            if not row or not row["ack"]:
+                return None
+            # A quoted notice or a real user prompt appended to one is never
+            # an instruction to stop. Match the entire bridge-generated notice.
+            import native
+            record = db.execute("SELECT id,name FROM project WHERE singleton=1").fetchone()
+            if prompt.strip().replace("\r\n", "\n") != native.notice(record, project["root"], row):
+                return None
         finally:
             db.close()
         return number if row and row["ack"] else None
@@ -571,7 +626,7 @@ def run_hook(provider, data, now=None):
     """Returns the JSON the app should get (or None). Pure with respect to stdin/stdout, so it is testable."""
     now = now or time.time()
     session, event = data.get("session_id"), data.get("hook_event_name")
-    if not stable(session) or event not in EVENTS:
+    if not stable(session) or (event not in EVENTS and not (provider == "codex" and event == "Interrupt")):
         return None
     session = session.lower()
     if data.get("agent_id") or data.get("agent_type"):
@@ -585,6 +640,12 @@ def run_hook(provider, data, now=None):
 
     # presence: what the bridge reads to choose between steering, waking and reporting "closed"
     path = _path("presence", provider, session)
+    if event == "Interrupt":
+        # A delayed interrupt from an older turn must not clear the new turn.
+        previous = _read(path) or {}
+        if data.get("turn_id") and data["turn_id"] == previous.get("turn_id") and previous.get("busy"):
+            correct(provider, session, "idle", now=now, observed_at=previous.get("at"))
+        return None
     busy = event in ("UserPromptSubmit", "PostToolUse")
     write = True
     if event == "PostToolUse":
@@ -632,7 +693,7 @@ def run_hook(provider, data, now=None):
 
     parts = []
     if event == "UserPromptSubmit":
-        handled = stale_wake(prompt, projects)
+        handled = stale_wake(prompt, projects, provider, session)
         if handled is not None:
             parts.append("[Agent Duet] This wake is out of date: message #%d was already handled and acknowledged. "
                          "End this turn at once with one short line; do no work and send no reply." % handled)
@@ -651,6 +712,9 @@ def run_hook(provider, data, now=None):
             pass
         mail = collect(provider, session, projects, False, now)
         if mail:
+            # A stale wake must not override newer legitimate work.
+            if event == "UserPromptSubmit" and handled is not None:
+                parts = [line for line in parts if not line.startswith("[Agent Duet] This wake is out of date")]
             parts.append(render("[Agent Duet] Mail from your peer arrived while this conversation was not looking.", mail))
     if not parts:
         return None
@@ -658,6 +722,13 @@ def run_hook(provider, data, now=None):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "interrupt" and argv[2] in ("on", "off"):
+        try:
+            print(configure_interrupt(argv[2] == "on"))
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            sys.stderr.write("Could not update the optional Codex hook: %s\n" % exc)
+            return 1
     if len(argv) >= 3 and argv[1] == "hook" and argv[2] in ("codex", "claude"):
         try:
             data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
